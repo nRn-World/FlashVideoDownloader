@@ -28,7 +28,7 @@
 
   <h2>Summary</h2>
   <p>Download history, settings and your optional Pro license key stay <strong>on your device</strong>. We do not collect video URLs or browsing history on a server.</p>
-  <p>To enforce the Free limit of 1 download every 2 hours after reinstall, the extension may contact a small rate-limit service. That service does not receive page URLs or file names. It stores a one-way hash of your network address and a timestamp for up to 2 hours, then deletes it.</p>
+  <p>To enforce the Free limit of 5 downloads per day after reinstall, the extension may contact a small rate-limit service. That service does not receive page URLs or file names. It stores a one-way hash of your network address and a timestamp for up to 24 hours, then deletes it.</p>
 
   <h2>Ads</h2>
   <p>The <strong>Free tier</strong> shows small promotional banners ("house ads") inside the extension popup — for example an invitation to upgrade to Pro, support the developer, or rate the extension. These banners are bundled with the extension: they contain no third-party code, call no ad network, and do not track you. Clicking a banner simply opens the linked page in a new tab.</p>
@@ -59,13 +59,13 @@
     <li>No cloud upload of your videos or browsing history.</li>
     <li>No bypass of DRM-protected or restricted streaming platforms.</li>
     <li>No collection of payment information (optional Pro purchases are completed on Ko-fi; Ko-fi/PayPal process payment under their own policies).</li>
-    <li>No storage of raw IP addresses — the optional rate-limit service stores only a one-way hash for up to 2 hours.</li>
+    <li>No storage of raw IP addresses — the optional rate-limit service stores only a one-way hash for up to 24 hours.</li>
   </ul>
 
   <h2>Free-tier rate limit (not active in this build)</h2>
   <p><strong>This build of the extension makes no request to any rate-limit service.</strong> The endpoint address is empty
   in the shipped code, so the code path is never taken: no network identifier, no hash and no timestamp leaves your device.
-  The Free limit of 1 download every 2 hours is enforced entirely locally.</p>
+  The Free limit of 5 downloads per day is enforced entirely locally.</p>
   <p>The section below describes what <em>would</em> be processed if we ever enable the optional service in a future version.
   It is written now so that the description never has to be written after the fact.</p>
   <ul>
@@ -75,7 +75,7 @@
     the request. No video URL, no filename, no browsing history, no licence key, and never the raw network address itself.</li>
     <li><strong>Legal basis:</strong> our legitimate interest (Art. 6(1)(f) GDPR) in preventing trivial abuse of the Free tier.
     We have kept the data to the minimum needed for that purpose and it cannot be used to identify you in practice.</li>
-    <li><strong>Retention:</strong> at most 2 hours, after which it is deleted. It is not used for profiling, marketing or any
+    <li><strong>Retention:</strong> at most 24 hours, after which it is deleted. It is not used for profiling, marketing or any
     other purpose, and it is never sold or shared.</li>
     <li><strong>Transfers:</strong> if the service is hosted outside your country, we would rely on the European Commission’s
     standard contractual clauses and would not enable it without them in place.</li>
@@ -84,7 +84,7 @@
   <p>Enabling it would be a change to this policy, and the “Last updated” date above would change with it.</p>
 
   <h2>Pro upgrade (optional paid feature)</h2>
-  <p>Flash Video Downloader is free to install. The Free tier allows <strong>1 video download every 2 hours</strong> and 1 concurrent download. An optional Pro upgrade (EUR 10.99, one-time lifetime license) unlocks unlimited downloads, 3 concurrent downloads, and unlimited local history. Payment is processed on Ko-fi (https://ko-fi.com/s/72a48b875e). After payment, Ko-fi shows your license key. You activate it in Settings → Pro. The extension stores a hashed license token locally, not the key in source code. No payment card data is collected or processed by the extension.</p>
+  <p>Flash Video Downloader is free to install. The Free tier allows <strong>5 video downloads per day</strong> and 1 concurrent download. An optional Pro upgrade (EUR 10.99, one-time lifetime license) unlocks unlimited downloads, 3 concurrent downloads, and unlimited local history. Payment is processed on Ko-fi (https://ko-fi.com/s/72a48b875e). After payment, Ko-fi shows your license key. You activate it in Settings → Pro. The extension stores a hashed license token locally, not the key in source code. No payment card data is collected or processed by the extension.</p>
 
   <h2>Permissions explained</h2>
   <ul>

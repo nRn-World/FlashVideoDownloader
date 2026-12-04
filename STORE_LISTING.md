@@ -61,7 +61,7 @@ FEATURES
 • 6 languages (English, Svenska, Español, Français, Türkçe, العربية)
 
 FREE TIER
-• 1 download every 2 hours
+• 5 downloads per day
 • 1 download at a time
 • Last 10 downloads in history
 
@@ -215,7 +215,7 @@ AMO-beskrivningen (detail page) säger fortfarande "1 download per rolling hour"
 
 ```
 FREE TIER
-• 1 download every 2 hours
+• 5 downloads per day
 • 1 download at a time
 • Last 10 downloads in history
 

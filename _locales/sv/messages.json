@@ -170,8 +170,8 @@
   "featureConcurrentDownloads": {
     "message": "Parallella nedladdningar"
   },
-  "featureHourlyDownloads": {
-    "message": "Nedladdningar per 2 timmar"
+  "featureDailyDownloads": {
+    "message": "Gratisnedladdningar per dag"
   },
   "featureHistory": {
     "message": "Nedladdningshistorik"
@@ -200,8 +200,8 @@
   "limitUnlimited": {
     "message": "Obegränsat"
   },
-  "limitOnePerHour": {
-    "message": "1"
+  "limitPerDay": {
+    "message": "5"
   },
   "proPrice": {
     "message": "€10.99"
@@ -297,7 +297,7 @@
     "message": "Nedladdningsgräns nådd"
   },
   "rateLimitMessagePlural": {
-    "message": "Gratisanvändare kan ladda ner 1 video per 2 timmar. Försök igen senare."
+    "message": "Du har använt dagens gratisnedladdningar (5 per dag). Nästa gratisedladdning om {time}."
   },
   "rateLimitProPitch": {
     "message": "⚡ Uppgradera till Pro för obegränsade nedladdningar — ingen väntetid!"
@@ -327,7 +327,7 @@
     "message": "Har du redan en licensnyckel?"
   },
   "proHook": {
-    "message": "Gratis är begränsat till 1 videonedladdning per {hours} timmar."
+    "message": "Gratis innehåller 5 nedladdningar per dag."
   },
   "durationHourShort": {
     "message": "tim"
@@ -399,7 +399,7 @@
     "message": "Skaffa Pro — obegränsade nedladdningar"
   },
   "adProText": {
-    "message": "Gratis är begränsat till 1 nedladdning per {hours} timmar. Pro tar bort gränsen och den här reklamen."
+    "message": "Gratis innehåller 5 nedladdningar per dag. Pro tar bort gränsen och den här reklamen."
   },
   "adTipTitle": {
     "message": "Stötta utvecklaren"

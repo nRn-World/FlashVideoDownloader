@@ -10,8 +10,8 @@
 </p>
 
 <p align="center">
-  <a href="https://chromewebstore.google.com/detail/blbajmihakahbldejkginpccillhakdg"><img src="https://img.shields.io/badge/Download-Chrome%20Web%20Store-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white&labelColor=0B57D0" alt="Download on Chrome Web Store" /></a>
-  <a href="https://github.com/nRn-World/FlashVideoDownloader"><img src="https://img.shields.io/badge/Version-3.5.3-00C853?style=for-the-badge&logo=semver&logoColor=white&labelColor=00A041" alt="Version 3.5.0" /></a>
+  <a href="https://chromewebstore.google.com/detail/flash-video-downloader/blbajmihakahbldejkginpccillhakdg"><img src="https://img.shields.io/badge/Download-Chrome%20Web%20Store-4285F4?style=for-the-badge&logo=googlechrome&logoColor=white&labelColor=0B57D0" alt="Download on Chrome Web Store" /></a>
+  <a href="https://github.com/nRn-World/FlashVideoDownloader"><img src="https://img.shields.io/badge/Version-3.6.2-00C853?style=for-the-badge&logo=semver&logoColor=white&labelColor=00A041" alt="Version 3.6.2" /></a>
   <a href="https://developer.chrome.com/docs/extensions/mv3/"><img src="https://img.shields.io/badge/Manifest-V3-FF6D00?style=for-the-badge&logo=googlechrome&logoColor=white&labelColor=E65100" alt="Manifest V3" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-CC%20BY--NC%204.0-00BFA5?style=for-the-badge&logo=creativecommons&logoColor=white&labelColor=00897B" alt="License CC BY-NC 4.0" /></a>
   <a href="https://ko-fi.com/s/72a48b875e"><img src="https://img.shields.io/badge/Pro-EUR%2010.99%20lifetime-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white&labelColor=D32F2F" alt="Buy Pro on Ko-fi" /></a>
@@ -30,7 +30,7 @@ The extension focuses on **visible page videos**, offers **pause / resume / canc
 | | Free | Pro |
 |---|---|---|
 | Detect, preview, pause / resume / cancel | Yes | Yes |
-| Downloads every 2 hours | **1** | Unlimited |
+| Free downloads per day | **5** | Unlimited |
 | Concurrent downloads | 1 | 3 |
 | Download history | Last 10 | Unlimited |
 | Ads in the popup | Shown | **None** |
@@ -73,12 +73,12 @@ Buy Pro on [Ko-fi](https://ko-fi.com/s/72a48b875e). After payment, copy the lice
 |---|---|
 | **Detection** | Network sniffing + visible `<video>` scanning on the active tab |
 | **Formats** | MP4, WEBM, FLV, MKV, MOV, AVI, M3U8, MPD, TS, MP3, and more |
-| **HLS / streams** | Offscreen pipeline merges segments into a playable file (TS → MP4 remux via mux.js) |
+| **HLS / streams** | Offscreen pipeline merges segments into a playable file: TS is remuxed to MP4 via mux.js, and fragmented MP4 playlists keep their EXT-X-MAP init segment so the result opens in any player. The container is read from the bytes, so segments served without a .ts suffix are handled the same way. |
 | **Download control** | Pause, resume, cancel, and global active-download banner |
 | **Save location** | Ask each time, or save all videos to a folder you pick on your computer |
 | **Languages** | English, Svenska, Türkçe, Español, Français, العربية |
 | **History** | Last 10 (Free) or unlimited (Pro), optional 24-hour auto-cleanup |
-| **Rate limits** | Free: 1 download every 2 hours, 1 concurrent. Pro: unlimited, 3 concurrent |
+| **Rate limits** | Free: 5 downloads per day (rolling 24 h), 1 concurrent. Pro: unlimited, 3 concurrent |
 | **Pro** | Optional EUR 10.99 lifetime license via [Ko-fi](https://ko-fi.com/s/72a48b875e) |
 | **Ads** | Free users see a small bundled "Sponsored" banner (an affiliate offer, or a house ad as fallback); Pro sees none |
 | **Privacy** | On-demand content script injection · no analytics · no third-party code inside the extension · blocked-host list |
@@ -87,7 +87,7 @@ Buy Pro on [Ko-fi](https://ko-fi.com/s/72a48b875e). After payment, copy the lice
 
 ## Download
 
-**[⬇ Add Flash Video Downloader from the Chrome Web Store](https://chromewebstore.google.com/detail/blbajmihakahbldejkginpccillhakdg)**
+**[⬇ Add Flash Video Downloader from the Chrome Web Store](https://chromewebstore.google.com/detail/flash-video-downloader/blbajmihakahbldejkginpccillhakdg)**
 
 1. Open the store listing
 2. Click **Add to Chrome**
@@ -172,7 +172,7 @@ are accepted. The same check runs in `background.js`, so a download cannot start
 | `offscreen.js` | HLS/generic download engine, blob merge, file delivery |
 | `content.js` | Visible video DOM scan (on-demand injection) |
 | `popup.js` / `.html` / `.css` | UI, settings, history, progress, Pro upgrade |
-| `license.js` | Pro license check and Free download window (1 per 2 hours) |
+| `license.js` | Pro license check and Free download window (5 per 24 hours) |
 | `ads.js` | Free-tier ad slot: your affiliate offers (configurable) with house-ad fallback, hidden for Pro |
 | `blocked-hosts.js` | DRM / policy-restricted platform blocklist |
 | `storage-handles.js` | File System Access directory handle persistence |
@@ -246,7 +246,7 @@ for the source code only.
 **nRn World**  
 Email: [bynrnworld@gmail.com](mailto:bynrnworld@gmail.com)  
 GitHub: [nRn-World/FlashVideoDownloader](https://github.com/nRn-World/FlashVideoDownloader)  
-Chrome Web Store: [Flash Video Downloader](https://chromewebstore.google.com/detail/blbajmihakahbldejkginpccillhakdg)  
+Chrome Web Store: [Flash Video Downloader](https://chromewebstore.google.com/detail/flash-video-downloader/blbajmihakahbldejkginpccillhakdg)  
 Privacy policy: [nrn-world.github.io/FlashVideoDownloader/privacy.html](https://nrn-world.github.io/FlashVideoDownloader/privacy.html)  
 Terms of Service: [nrn-world.github.io/FlashVideoDownloader/terms.html](https://nrn-world.github.io/FlashVideoDownloader/terms.html)
 
@@ -256,6 +256,10 @@ Terms of Service: [nrn-world.github.io/FlashVideoDownloader/terms.html](https://
 
 | Version | Highlights |
 |---|---|
+| **3.6.2** | The what's new card now matches the licence. Free users see the 5 downloads per day news with the rating ask, while Pro users see a short note that m3u8 downloads are repaired and that the lecture or course video they tried before will now download and play. Pro users never see the free plan news or the rating ask. |
+| **3.6.1** | HLS downloads are repaired. Fragmented MP4 playlists now save with their initialization segment in front, so the saved MP4 opens and plays instead of failing with a track header error, and streams whose segment URLs carry no .ts suffix are remuxed from MPEG TS instead of being saved as raw transport stream bytes. Playlists served without an m3u8 suffix are recognised by their content. Pro and the Free tier are unchanged. |
+| **3.6.0** | Free tier relaxed from 1 download every 2 hours to **5 downloads per day** (rolling 24 hour window), shown as a live quota line in the popup ("3 of 5 free downloads left today"). The card that announces changes once per version now shows the news in all 6 languages and carries a **Rate 5 stars** button that opens the Chrome Web Store review form directly. Review links point at the canonical listing URL. Pro is unchanged. |
+| **3.5.8** | Downloads behind token-protected CDNs work: the extension's own HLS playlist and segment requests now carry the page as `Referer` through a declarativeNetRequest rule — including the redirect hop to the CDN host — so streams that answered 403 finish and save as a normal video. Pages that advertise a video URL nobody can fetch (eporner's `gvideo.` host) now offer the file that actually plays instead. The popup no longer hangs on “Sniffing…” behind pages whose ad frames never settle, and a reloaded extension picks up new scan logic without needing a tab reload. |
 | **3.5.3** | Pro licenses are now verified against a license server, so Pro cannot be unlocked by editing local storage. Existing Pro users keep Pro without re-entering their key, including when offline. |
 | **3.5.2** | Copyright hardening: more platforms blocked (TikTok, Instagram, Facebook, X, Snapchat, Hulu, Paramount+, Peacock, Crunchyroll), rights-holder contact in the Terms, store listing and README, full Apache-2.0 text for mux.js. Chrome and Firefox builds now share one version number. |
 | **3.5.1** | **Firefox only** — the build number for the AMO upload (`FIREFOX_VERSION` in `prepare_firefox_zip.py`); `manifest.json` in the source and the Chrome package stay at 3.5.0. Adds **Firefox for Android** support: the package opts in through `browser_specific_settings.gecko_android`, and because that browser has no downloads API (Mozilla bug 1538348, still open) the download engine runs in a real tab there and offers the finished file as an `<a download>` link the user taps to save, while a `blob:` video is read through the content script instead of a click the extension makes on the user's behalf. Desktop is untouched — it still saves through the downloads API, and the folder settings are only hidden where that API does not exist. Nine device-only test cases are listed in `TESTING.md`. |

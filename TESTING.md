@@ -27,13 +27,13 @@ This document outlines the testing steps for the new freemium features in v3.3.0
 4. **Expected:** Download starts successfully
 5. **Expected:** Free users can download 1 video at a time
 
-### Test: Free rate limit (1 download per 2 hours)
-1. Download one video successfully (wait for completion)
-2. Immediately try to download a second video
+### Test: Free rate limit (5 downloads per day)
+1. Download five videos successfully (wait for each completion)
+2. Immediately try to download a sixth video
 3. **Expected:** Rate limit modal appears
-4. **Expected:** Message: "Free users can download 1 video every 2 hours. You can download again in X h Y min."
+4. **Expected:** Message: "You've used today's free downloads (5 per day). Next free download in X h Y min."
 5. **Expected:** "Upgrade to Pro" button visible
-6. **After 2 hours:** Second download should work
+6. **After the oldest slot expires (up to 24 h):** A new download should work
 
 ### Test: Concurrent download limit (Free)
 1. Start downloading one video
@@ -276,7 +276,7 @@ Robin must configure before publishing:
 
 ## Summary
 
-- ✅ Free tier: Core download functionality intact (1 download per 2 hours, 1 concurrent)
+- ✅ Free tier: Core download functionality intact (5 downloads per day, 1 concurrent)
 - ✅ Pro tier: Unrestricted downloads, 3+ concurrent, batch, unlimited history, export
 - ✅ License: plaintext key is not in git; only Ko-fi buyers see it
 - ✅ UI: Pro section polished, comparison table clear, rate limit modal

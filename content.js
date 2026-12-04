@@ -4,7 +4,7 @@
 (() => {
   if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.id) return;
   // Bump token when SCAN_PAGE logic changes so re-inject works without full tab reload
-  const FVD_CONTENT_BUILD = '3.3.7-universal';
+  const FVD_CONTENT_BUILD = '3.7.1-streamphp';
   if (globalThis.__FVD_CONTENT_BUILD__ === FVD_CONTENT_BUILD) return;
   globalThis.__FVD_CONTENT_BUILD__ = FVD_CONTENT_BUILD;
   globalThis.__FVD_CONTENT_LOADED__ = true;
@@ -319,7 +319,7 @@
     if (url.startsWith('//')) url = 'https:' + url;
     if (!/^https?:\/\//i.test(url)) return null;
     // Reject failed XOR that yields printable junk without a real media hint
-    if (!/\.(m3u8|m3u|mpd|mp4|webm)(?:\?|#|$|\/)/i.test(url) && !/\/hls\//i.test(url) && !(meta && meta.kind === 'model')) {
+    if (!/\.(m3u8|m3u|mpd|mp4|webm)(?:\?|#|$|\/)/i.test(url) && !/\/hls\//i.test(url) && !(meta && (meta.kind === 'model' || meta.kind === 'hls'))) {
       // Still allow CDN paths that look like video delivery
       if (!/\/(video|videos|media|stream|play)/i.test(url)) return null;
     }
@@ -535,12 +535,12 @@
             const quality = qualityLabelFrom(item.videoQuality);
             if (item.contentUrl && typeof item.contentUrl === 'string') {
               addUrl(item.contentUrl, `${name}${quality ? '_' + quality : ''}.mp4`, 0, {
-                fromPlaylist: true,
+                fromStructured: true,
                 quality
               });
             }
             if (item.embedUrl && typeof item.embedUrl === 'string' && hasMediaExtension(item.embedUrl)) {
-              addUrl(item.embedUrl, `${name}.mp4`, 0, { fromPlaylist: true });
+              addUrl(item.embedUrl, `${name}.mp4`, 0, { fromStructured: true });
             }
           }
         }
@@ -564,22 +564,35 @@
     const selector = '[data-src], [data-video], [data-video-url], [data-url], [data-file], [data-stream], [data-hls], [data-mp4], [data-live]';
     const elements = document.querySelectorAll(selector);
     const attrs = ['data-src', 'data-video', 'data-video-url', 'data-url', 'data-file', 'data-stream', 'data-hls', 'data-mp4', 'data-live'];
+    const hasHlsScript = !!document.querySelector('script[src*="hls"]');
     for (const el of elements) {
+      const isMediaTag = el.tagName === 'VIDEO' || el.tagName === 'AUDIO' || el.tagName === 'SOURCE';
       for (const attr of attrs) {
         const val = el.getAttribute(attr);
         if (!val || typeof val !== 'string') continue;
-        if (hasMediaExtension(val) || isTubeCmsVideoUrl(val)) {
+        const isStreamAttr = attr === 'data-hls' || attr === 'data-stream';
+        const looksLikeMediaEndpoint = isMediaTag && (isStreamAttr || /\/stream\.php\b/i.test(val));
+        if (hasMediaExtension(val) || isTubeCmsVideoUrl(val) || looksLikeMediaEndpoint) {
           if (isFakeOrTrailerMediaUrl(val)) continue;
           if (/trafficready|magsrv|pemsrv|doubleclick/i.test(val)) continue;
           const q = el.getAttribute('label') || el.getAttribute('res') || el.getAttribute('data-quality') || '';
-          addUrl(val, `${pageTitle}${q ? '_' + q : ''}.mp4`, 0, { fromElement: true, quality: q });
+          const forceFormat = (isStreamAttr || /\/stream\.php\b/i.test(val) && hasHlsScript) ? 'M3U8' : '';
+          addUrl(val, `${pageTitle}${q ? '_' + q : ''}.mp4`, 0, {
+            fromElement: true,
+            fromPlaylist: forceFormat === 'M3U8',
+            forceFormat,
+            quality: q
+          });
         }
       }
     }
   }
 
   function collectScriptRegexSources(addUrl) {
-    const scripts = document.querySelectorAll('script:not([src])');
+    // Structured data (JSON-LD) is page metadata, not player config, and its contentUrl
+    // often points at a URL nobody can fetch (eporner's gvideo host answers 403 for
+    // everyone). Only real inline scripts are scanned here.
+    const scripts = document.querySelectorAll('script:not([src]):not([type="application/ld+json"])');
     const pageTitle = (document.title || 'video').trim() || 'video';
     const MEDIA_REGEX = /https?:\/\/[^\s"'<>]+\.(?:mp4|webm|m3u8|mpd|mov|mkv)(?:\?[^\s"'<>]*)?/gi;
     for (const s of scripts) {
@@ -648,7 +661,9 @@
             const urlExt = (cleanUrl.match(/\.([a-z0-9]{2,5})(?:\?|#|$)/i) || [])[1];
             if (urlExt) rawExt = urlExt.toUpperCase();
           }
-          if (/\.m3u8(?:\?|#|$|\/)/i.test(cleanUrl) || rawExt === 'M3U8' || rawExt === 'M3U') {
+          if (meta && meta.forceFormat) {
+            ext = meta.forceFormat;
+          } else if (/\.m3u8(?:\?|#|$|\/)/i.test(cleanUrl) || rawExt === 'M3U8' || rawExt === 'M3U') {
             ext = 'M3U8';
           } else if (/\.mpd(?:\?|#|$|\/)/i.test(cleanUrl) || rawExt === 'MPD') {
             ext = 'MPD';
@@ -673,6 +688,8 @@
           duration: formatTimeText(durationSec)
         };
         if (meta && meta.fromPlaylist) item.fromPlaylist = true;
+        if (meta && meta.fromElement) item.fromElement = true;
+        if (meta && meta.fromStructured) item.fromStructured = true;
         if (meta && meta.quality) item.quality = meta.quality;
         if (meta && meta.format) item.format = meta.format;
         items.push(item);
@@ -759,6 +776,14 @@
       if (tubeSources.length > 0) finalItems = tubeSources;
     }
 
+    // A structured-data URL is metadata, not what the player plays: eporner's contentUrl
+    // points at a host that answers 403 while the real file sits on another CDN and only
+    // appears in the page's own media element. When such an element exists, trust it.
+    if (finalItems.some(i => i.fromElement)) {
+      const withoutStructured = finalItems.filter(i => !i.fromStructured);
+      if (withoutStructured.length) finalItems = withoutStructured;
+    }
+
     return {
       items: finalItems,
       visibleVideoCount: visibleVideos.length,
@@ -832,6 +857,50 @@
       })();
       return true;
     }
+    if (req && req.type === 'FETCH_PAGE_RESOURCE') {
+      (async () => {
+        try {
+          let target = null;
+          try { target = new URL(req.url); } catch (e) { target = null; }
+          if (!target || !/^https?:$/.test(target.protocol)) {
+            sendResponse({ ok: false, error: 'Invalid URL' });
+            return;
+          }
+          // Only the page's own origin: the cookie is first-party here, and this must
+          // not become a way to read other sites through the tab.
+          if (target.origin !== window.location.origin) {
+            sendResponse({ ok: false, error: 'Cross-origin fetch refused' });
+            return;
+          }
+          const res = await fetch(target.href, { credentials: 'include', cache: 'no-store' });
+          if (!res.ok) {
+            sendResponse({ ok: false, status: res.status, error: 'HTTP ' + res.status });
+            return;
+          }
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          if (req.mode === 'base64') {
+            const buffer = new Uint8Array(await res.arrayBuffer());
+            if (buffer.byteLength > 64 * 1024) {
+              sendResponse({ ok: false, error: 'Resource too large' });
+              return;
+            }
+            let binary = '';
+            for (let i = 0; i < buffer.byteLength; i++) binary += String.fromCharCode(buffer[i]);
+            sendResponse({ ok: true, status: res.status, contentType, base64: btoa(binary), size: buffer.byteLength });
+            return;
+          }
+          const text = await res.text();
+          if (text.length > 4 * 1024 * 1024) {
+            sendResponse({ ok: false, error: 'Resource too large' });
+            return;
+          }
+          sendResponse({ ok: true, status: res.status, contentType, text });
+        } catch (e) {
+          sendResponse({ ok: false, error: e && e.message ? e.message : 'Page fetch failed' });
+        }
+      })();
+      return true;
+    }
     if (req && req.type === 'DOWNLOAD_URL') {
       (async () => {
         try {
@@ -892,7 +961,655 @@
       }
       return true;
     }
+    if (req.type === 'START_PAGE_PICKER') {
+      if (window.top !== window.self) return false;
+      startPagePicker(req.labels || {}, req.maxPick);
+      sendResponse({ ok: true, active: true, items: getPickedPageItems() });
+      return true;
+    }
+    if (req.type === 'STOP_PAGE_PICKER') {
+      if (window.top !== window.self) return false;
+      stopPagePicker(false);
+      sendResponse({ ok: true, active: false });
+      return true;
+    }
+    if (req.type === 'GET_PAGE_PICKER_STATE') {
+      sendResponse({ active: pagePickerActive, items: getPickedPageItems() });
+      return true;
+    }
     return false;
+  }
+
+  // === Interactive On-Page Video Picker ===
+  // Uses a full-screen transparent shield so NO click on the page can ever navigate or open
+  // a new tab while picking. Supports both inline <video> elements and video thumbnail links.
+  let pagePickerActive = false;
+  let pickerBanner = null;
+  let pickerOverlayRoot = null;
+  let pickerHoverBox = null;
+  let pickerShield = null;
+  let pickerLabels = {
+    hint: 'Click videos on the page to select',
+    selected: '{count} selected',
+    done: 'Done (Esc)'
+  };
+  let pickerMaxPick = 5;
+  const pickedPageVideos = new Map(); // key (mediaUrl or pageUrl) -> { item, el, resolving }
+
+  function resolveUrlSafe(raw, base) {
+    if (!raw || typeof raw !== 'string') return '';
+    try {
+      return new URL(raw.trim(), base || document.baseURI || window.location.href).href;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function isVideoCardAnchor(a) {
+    if (!a || a.tagName !== 'A') return false;
+    const href = resolveUrlSafe(a.getAttribute('href'));
+    if (!href || !/^https?:/i.test(href)) return false;
+    // Ignore same-page hash links
+    if (href.split('#')[0] === window.location.href.split('#')[0] && href.includes('#')) return false;
+    if (hasMediaExtension(href)) return true;
+    if (a.querySelector('video, img, picture, canvas')) return true;
+    const r = a.getBoundingClientRect();
+    // Overlay <a class="cover"> or card link covering a thumbnail area
+    if (r.width >= 60 && r.height >= 40) return true;
+    if (/\/(video|watch|v|clip|movie|embed|album|media|view|reel|short|post)\b/i.test(href)) return true;
+    return false;
+  }
+
+  function findCardAnchorNearNode(node) {
+    let cur = node;
+    for (let depth = 0; depth < 5 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
+      if (cur.tagName === 'A' && isVideoCardAnchor(cur)) return cur;
+      if (cur.querySelector) {
+        const hasVisual = cur.querySelector('video, img, picture');
+        const link = cur.querySelector('a[href]');
+        if (hasVisual && link) {
+          const r = cur.getBoundingClientRect();
+          if (r.width >= 80 && r.height >= 50 && r.width <= window.innerWidth * 0.9 && r.height <= window.innerHeight * 0.9) {
+            const href = resolveUrlSafe(link.getAttribute('href'));
+            if (href && /^https?:/i.test(href)) {
+              return { cardEl: cur, anchorEl: link };
+            }
+          }
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function getTitleForElement(el, fallbackUrl) {
+    if (el) {
+      const attrs = [
+        el.getAttribute && el.getAttribute('title'),
+        el.getAttribute && el.getAttribute('aria-label'),
+        el.getAttribute && el.getAttribute('download')
+      ];
+      const img = el.querySelector && el.querySelector('img[alt]');
+      if (img && img.alt) attrs.push(img.alt);
+      const heading = el.querySelector && el.querySelector('h1,h2,h3,h4,.title,[class*="title"]');
+      if (heading && heading.textContent) attrs.push(heading.textContent);
+      if (el.textContent) attrs.push(el.textContent);
+      for (const raw of attrs) {
+        const clean = (raw || '').replace(/\s+/g, ' ').trim();
+        if (clean.length >= 2) {
+          return clean.slice(0, 80).replace(/[/\\?%*:|"<>]/g, '_');
+        }
+      }
+    }
+    try {
+      const p = new URL(fallbackUrl).pathname.split('/').filter(Boolean).pop() || 'video';
+      return p.replace(/\.[^.]+$/, '').replace(/[/\\?%*:|"<>]/g, '_').slice(0, 60) || 'video';
+    } catch (e) {
+      return 'video';
+    }
+  }
+
+  function extractVideoItemFromElement(el) {
+    if (!el) return null;
+    if (el.tagName === 'VIDEO') {
+      const cands = mediaElementCandidateObjects(el)
+        .map(c => ({ url: resolveUrlSafe(c.url), quality: c.quality }))
+        .filter(c => c.url && /^(https?:|blob:)/i.test(c.url));
+      const httpCand = cands.find(c => /^https?:/i.test(c.url) && !isFakeOrTrailerMediaUrl(c.url)) || cands[0];
+      if (!httpCand) return null;
+      const u = httpCand.url;
+      const extMatch = u.split(/[?#]/)[0].match(/\.([a-z0-9]{2,5})$/i);
+      const ext = extMatch ? extMatch[1].toUpperCase() : 'MP4';
+      const isStream = ext === 'M3U8' || ext === 'M3U' || ext === 'MPD';
+      const dur = (el.duration && isFinite(el.duration) && el.duration > 0) ? formatTimeText(el.duration) : '';
+      const res = (el.videoWidth && el.videoHeight) ? `${el.videoWidth}x${el.videoHeight}` : (httpCand.quality || '');
+      const title = getTitleForElement(el, u);
+      return {
+        url: u,
+        filename: title ? `${title}.${isStream ? 'mp4' : ext.toLowerCase()}` : '',
+        format: isStream ? (ext === 'MPD' ? 'MPD' : 'M3U8') : (ext || 'MP4'),
+        type: isStream ? 'stream' : 'video',
+        duration: dur,
+        resolution: res,
+        poster: el.poster ? resolveUrlSafe(el.poster) : '',
+        initiator: window.location.href
+      };
+    }
+
+    if (el.tagName === 'A') {
+      const href = resolveUrlSafe(el.getAttribute('href'));
+      if (!href || !/^(https?:|blob:)/i.test(href)) return null;
+      if (hasMediaExtension(href)) {
+        const extMatch = href.split(/[?#]/)[0].match(/\.([a-z0-9]{2,5})$/i);
+        const ext = extMatch ? extMatch[1].toUpperCase() : 'MP4';
+        const isStream = ext === 'M3U8' || ext === 'M3U' || ext === 'MPD';
+        const title = getTitleForElement(el, href);
+        return {
+          url: href,
+          filename: title ? `${title}.${isStream ? 'mp4' : ext.toLowerCase()}` : '',
+          format: isStream ? (ext === 'MPD' ? 'MPD' : 'M3U8') : ext,
+          type: isStream ? 'stream' : 'video',
+          initiator: window.location.href
+        };
+      }
+      // Check if the anchor contains an inline <video> with a real (non-trailer) source
+      const innerVideo = el.querySelector('video');
+      if (innerVideo) {
+        const innerItem = extractVideoItemFromElement(innerVideo);
+        if (innerItem && innerItem.url && !isFakeOrTrailerMediaUrl(innerItem.url)) {
+          return innerItem;
+        }
+      }
+      // Video page link: mark for background resolution via same-origin fetch
+      return {
+        needsResolve: true,
+        pageUrl: href,
+        title: getTitleForElement(el, href)
+      };
+    }
+    return null;
+  }
+
+  function scoreResolvedUrl(url) {
+    const u = (url || '').toLowerCase();
+    if (!u || isFakeOrTrailerMediaUrl(u)) return -1;
+    // Never treat an HTML embed/watch page URL as a direct media file
+    if (!/\.(?:m3u8|m3u|mpd|mp4|webm|m4v|mov|mkv)(\?|#|$)/i.test(u)) return -1;
+    let score = 0;
+    if (/\.m3u8(\?|#|$)/i.test(u)) score += 60;
+    else if (/\.mpd(\?|#|$)/i.test(u)) score += 55;
+    else if (/\.mp4(\?|#|$)/i.test(u)) score += 50;
+    else if (/\.webm(\?|#|$)/i.test(u)) score += 45;
+    else score += 40;
+    if (/2160p|4k/i.test(u)) score += 40;
+    else if (/1440p/i.test(u)) score += 35;
+    else if (/1080p|fullhd/i.test(u)) score += 30;
+    else if (/720p|hd/i.test(u)) score += 20;
+    else if (/480p/i.test(u)) score += 10;
+    if (/master|index|playlist/i.test(u)) score += 12;
+    return score;
+  }
+
+  function extractFromHtmlDoc(html, baseUrl) {
+    const found = new Set();
+    let dataSrcCandidate = '';
+    let embedCandidate = '';
+    const hasHlsPlayerHint = /hls(?:\.light)?(?:\.min)?\.js/i.test(html);
+
+    const addCandidate = (raw, isVideoDataSrc) => {
+      if (!raw) return;
+      const unescaped = raw.replace(/\\\//g, '/').replace(/\\u0026/g, '&').replace(/&amp;/g, '&').trim();
+      const abs = resolveUrlSafe(unescaped, baseUrl);
+      if (!abs || !/^https?:/i.test(abs)) return;
+      if (isFakeOrTrailerMediaUrl(abs)) return;
+      if (/\.(?:m3u8|m3u|mpd|mp4|webm|m4v|mov|mkv)(\?|#|$)/i.test(abs)) {
+        found.add(abs);
+      } else if (isVideoDataSrc && !dataSrcCandidate) {
+        dataSrcCandidate = abs;
+      } else if (!embedCandidate && /\/(embed|player|e)\//i.test(abs)) {
+        embedCandidate = abs;
+      }
+    };
+
+    try {
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      doc.querySelectorAll('video, source').forEach((n) => {
+        addCandidate(n.getAttribute('src'), false);
+        for (const attr of ['data-src', 'data-hls', 'data-stream', 'data-url', 'data-file', 'data-video']) {
+          const v = n.getAttribute(attr);
+          if (v) addCandidate(v, true);
+        }
+      });
+      doc.querySelectorAll('meta[property="og:video"], meta[property="og:video:url"], meta[property="og:video:secure_url"], meta[name="twitter:player:stream"]').forEach((m) => {
+        addCandidate(m.getAttribute('content'), false);
+      });
+      if (!embedCandidate) {
+        doc.querySelectorAll('iframe[src]').forEach((f) => {
+          addCandidate(f.getAttribute('src'), false);
+        });
+      }
+    } catch (e) {}
+
+    const re = /(?:https?:\/\/|https?:\\\/\\\/)[^\s"'<>\\`]+?\.(?:m3u8|mpd|mp4|webm|m4v)(?:\?[^\s"'<>\\`]*)?/gi;
+    let m;
+    while ((m = re.exec(html)) !== null) {
+      addCandidate(m[0], false);
+      if (found.size >= 40) break;
+    }
+
+    return { found, dataSrcCandidate, embedCandidate, hasHlsPlayerHint };
+  }
+
+  async function resolveVideoFromPageLink(pageUrl, titleHint) {
+    try {
+      const resp = await fetch(pageUrl, { credentials: 'include' });
+      if (!resp.ok) return null;
+      const html = await resp.text();
+      let { found, dataSrcCandidate, embedCandidate, hasHlsPlayerHint } = extractFromHtmlDoc(html, pageUrl);
+
+      // If the watch page embeds a same-origin player (/embed/...), peek inside it too —
+      // many sites keep <video data-src="/stream.php?..."> inside the embed HTML.
+      if (found.size === 0 && !dataSrcCandidate && embedCandidate) {
+        try {
+          if (new URL(embedCandidate).origin === window.location.origin) {
+            const embResp = await fetch(embedCandidate, { credentials: 'include' });
+            if (embResp.ok) {
+              const embHtml = await embResp.text();
+              const sub = extractFromHtmlDoc(embHtml, embedCandidate);
+              sub.found.forEach((u) => found.add(u));
+              if (!dataSrcCandidate && sub.dataSrcCandidate) dataSrcCandidate = sub.dataSrcCandidate;
+              if (sub.hasHlsPlayerHint) hasHlsPlayerHint = true;
+            }
+          }
+        } catch (e) {}
+      }
+
+      if (found.size > 0) {
+        const ranked = Array.from(found)
+          .map((u) => ({ url: u, score: scoreResolvedUrl(u) }))
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score);
+        if (ranked.length > 0) {
+          const best = ranked[0].url;
+          const extMatch = best.split(/[?#]/)[0].match(/\.([a-z0-9]{2,5})$/i);
+          const ext = extMatch ? extMatch[1].toUpperCase() : 'MP4';
+          const isStream = ext === 'M3U8' || ext === 'M3U' || ext === 'MPD';
+          return {
+            url: best,
+            filename: titleHint ? `${titleHint}.${isStream ? 'mp4' : ext.toLowerCase()}` : '',
+            format: isStream ? (ext === 'MPD' ? 'MPD' : 'M3U8') : ext,
+            type: isStream ? 'stream' : 'video',
+            initiator: embedCandidate || pageUrl
+          };
+        }
+      }
+
+      if (dataSrcCandidate) {
+        const isHlsHint = hasHlsPlayerHint || /m3u8|hls|stream/i.test(dataSrcCandidate);
+        return {
+          url: dataSrcCandidate,
+          filename: titleHint ? `${titleHint}.mp4` : 'video.mp4',
+          format: isHlsHint ? 'M3U8' : 'MP4',
+          type: isHlsHint ? 'stream' : 'video',
+          initiator: embedCandidate || pageUrl
+        };
+      }
+
+      // If only an embed player URL was found (e.g. cross-origin /embed/...), hand it to
+      // background.js with needsBgResolve: true so the player runs in a silent background
+      // tab and its real .m3u8/.mp4 stream is sniffed.
+      if (embedCandidate) {
+        return {
+          url: embedCandidate,
+          filename: titleHint ? `${titleHint}.mp4` : 'video.mp4',
+          format: 'MP4',
+          type: 'video',
+          initiator: pageUrl,
+          needsBgResolve: true
+        };
+      }
+      return null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function findPickableMediaAtPoint(clientX, clientY) {
+    // Temporarily pierce our own transparent shield so elementsFromPoint sees the page underneath
+    if (pickerShield) pickerShield.style.pointerEvents = 'none';
+    let stack = [];
+    try {
+      stack = document.elementsFromPoint ? document.elementsFromPoint(clientX, clientY) : [];
+    } finally {
+      if (pickerShield && pagePickerActive) pickerShield.style.pointerEvents = 'auto';
+    }
+
+    let fallbackAnchor = null;
+    for (const node of stack) {
+      if (!node || (pickerBanner && pickerBanner.contains(node)) || (pickerOverlayRoot && pickerOverlayRoot.contains(node))) {
+        return null;
+      }
+      if (node === pickerShield || node === pickerHoverBox) continue;
+      if (node.tagName === 'VIDEO' && isVisibleMediaElement(node)) {
+        const direct = extractVideoItemFromElement(node);
+        const parentA = node.closest && node.closest('a[href]');
+        if (parentA && (!direct || isFakeOrTrailerMediaUrl(direct.url))) {
+          return { el: parentA, visualEl: parentA };
+        }
+        return { el: node, visualEl: node };
+      }
+      if (node.tagName === 'A') {
+        const href = resolveUrlSafe(node.getAttribute('href'));
+        if (href && hasMediaExtension(href)) return { el: node, visualEl: node };
+        if (!fallbackAnchor && isVideoCardAnchor(node)) fallbackAnchor = { el: node, visualEl: node };
+      }
+      if (!fallbackAnchor) {
+        const near = findCardAnchorNearNode(node);
+        if (near) {
+          if (near.tagName === 'A') fallbackAnchor = { el: near, visualEl: near };
+          else if (near.anchorEl) fallbackAnchor = { el: near.anchorEl, visualEl: near.cardEl || near.anchorEl };
+        }
+      }
+    }
+
+    if (fallbackAnchor) return fallbackAnchor;
+
+    // Fallback: check bounding rects of all visible <video> elements
+    const videos = collectVisibleVideos();
+    for (const v of videos) {
+      const r = v.getBoundingClientRect();
+      if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+        return { el: v, visualEl: v };
+      }
+    }
+    return null;
+  }
+
+  function getPickedPageItems() {
+    const out = [];
+    for (const [, entry] of pickedPageVideos) {
+      if (entry && entry.item && entry.item.url) {
+        out.push(entry.item);
+      }
+    }
+    return out;
+  }
+
+  function notifyPickerSelection() {
+    try {
+      chrome.runtime.sendMessage({
+        type: 'PAGE_PICKER_SELECTION_CHANGED',
+        active: pagePickerActive,
+        items: getPickedPageItems()
+      }).catch(() => {});
+    } catch (e) {}
+  }
+
+  function renderPickerOverlays() {
+    if (!pickerOverlayRoot) return;
+    while (pickerOverlayRoot.firstChild) pickerOverlayRoot.removeChild(pickerOverlayRoot.firstChild);
+
+    let index = 1;
+    let readyCount = 0;
+    for (const [, entry] of pickedPageVideos) {
+      if (!entry.el || !entry.el.isConnected) continue;
+      const r = entry.el.getBoundingClientRect();
+      if (r.width < 10 || r.height < 10) continue;
+      const box = document.createElement('div');
+      box.className = entry.resolving ? 'fvd-picker-selected-box resolving' : 'fvd-picker-selected-box';
+      box.style.left = `${r.left}px`;
+      box.style.top = `${r.top}px`;
+      box.style.width = `${r.width}px`;
+      box.style.height = `${r.height}px`;
+
+      const badge = document.createElement('div');
+      badge.className = entry.resolving ? 'fvd-picker-badge resolving' : 'fvd-picker-badge';
+      badge.textContent = entry.resolving ? '⏳' : `✓ ${index}`;
+      box.appendChild(badge);
+      pickerOverlayRoot.appendChild(box);
+      if (!entry.resolving) {
+        index++;
+        readyCount++;
+      }
+    }
+
+    if (pickerBanner) {
+      const countEl = pickerBanner.querySelector('.fvd-picker-banner-count');
+      if (countEl) {
+        countEl.textContent = (pickerLabels.selected || '{n} selected').replace('{n}', String(readyCount)).replace('{count}', String(readyCount));
+      }
+    }
+  }
+
+  function onPickerMouseMove(e) {
+    if (!pagePickerActive || !pickerHoverBox) return;
+    const hit = findPickableMediaAtPoint(e.clientX, e.clientY);
+    if (!hit || !hit.visualEl) {
+      pickerHoverBox.style.display = 'none';
+      return;
+    }
+    const r = hit.visualEl.getBoundingClientRect();
+    pickerHoverBox.style.display = 'block';
+    pickerHoverBox.style.left = `${r.left}px`;
+    pickerHoverBox.style.top = `${r.top}px`;
+    pickerHoverBox.style.width = `${r.width}px`;
+    pickerHoverBox.style.height = `${r.height}px`;
+  }
+
+  function blockPageEvent(e) {
+    if (!pagePickerActive) return;
+    if (pickerBanner && pickerBanner.contains(e.target)) return;
+    if (e.target === pickerShield) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+  }
+
+  function onPickerClick(e) {
+    if (!pagePickerActive) return;
+    if (pickerBanner && pickerBanner.contains(e.target)) return;
+
+    // ALWAYS block clicks while picker is active so nothing on the page can open/navigate
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+
+    const hit = findPickableMediaAtPoint(e.clientX, e.clientY);
+    if (!hit || !hit.el) return;
+    const target = hit.el;
+    const visualEl = hit.visualEl || hit.el;
+
+    const extracted = extractVideoItemFromElement(target);
+    if (!extracted) return;
+
+    if (extracted.needsResolve && extracted.pageUrl) {
+      const key = extracted.pageUrl;
+      if (pickedPageVideos.has(key)) {
+        pickedPageVideos.delete(key);
+        renderPickerOverlays();
+        notifyPickerSelection();
+        return;
+      }
+      if (pickedPageVideos.size >= pickerMaxPick) return;
+      const fallbackItem = {
+        url: extracted.pageUrl,
+        filename: (extracted.title || 'video') + '.mp4',
+        format: 'MP4',
+        type: 'video',
+        initiator: extracted.pageUrl,
+        needsBgResolve: true
+      };
+      pickedPageVideos.set(key, { item: fallbackItem, el: visualEl, resolving: true });
+      renderPickerOverlays();
+      notifyPickerSelection();
+      resolveVideoFromPageLink(extracted.pageUrl, extracted.title).then((resolved) => {
+        const cur = pickedPageVideos.get(key);
+        if (!cur) return; // User deselected while resolving
+        if (resolved && resolved.url) {
+          pickedPageVideos.set(key, { item: resolved, el: visualEl, resolving: false });
+        } else {
+          // Keep selected — background.js will resolve this page link via a silent background tab on Download
+          pickedPageVideos.set(key, { item: fallbackItem, el: visualEl, resolving: false });
+        }
+        renderPickerOverlays();
+        notifyPickerSelection();
+      });
+      return;
+    }
+
+    if (!extracted.url) return;
+    if (pickedPageVideos.has(extracted.url)) {
+      pickedPageVideos.delete(extracted.url);
+    } else {
+      if (pickedPageVideos.size >= pickerMaxPick) return;
+      pickedPageVideos.set(extracted.url, { item: extracted, el: visualEl, resolving: false });
+    }
+    renderPickerOverlays();
+    notifyPickerSelection();
+  }
+
+  function onPickerKeyDown(e) {
+    if (e.key === 'Escape' && pagePickerActive) {
+      stopPagePicker(true);
+    }
+  }
+
+  function startPagePicker(labels, maxPick) {
+    if (labels && typeof labels === 'object') {
+      pickerLabels = { ...pickerLabels, ...labels };
+    }
+    if (typeof maxPick === 'number' && maxPick > 0) {
+      pickerMaxPick = maxPick;
+    }
+    if (pagePickerActive) {
+      renderPickerOverlays();
+      return;
+    }
+    pagePickerActive = true;
+
+    let styleEl = document.getElementById('fvd-picker-style');
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = 'fvd-picker-style';
+      styleEl.textContent = `
+        #fvd-picker-shield {
+          position: fixed; inset: 0; z-index: 2147483645;
+          background: transparent; cursor: crosshair;
+        }
+        #fvd-picker-banner {
+          position: fixed; top: 14px; left: 50%; transform: translateX(-50%);
+          z-index: 2147483647; display: flex; align-items: center; gap: 10px;
+          background: rgba(15, 23, 42, 0.96); color: #f8fafc;
+          border: 1px solid rgba(59, 130, 246, 0.6); border-radius: 999px;
+          padding: 8px 14px; font: 600 13px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          box-shadow: 0 10px 30px rgba(0,0,0,0.45); backdrop-filter: blur(8px);
+        }
+        #fvd-picker-banner .fvd-picker-banner-count {
+          background: rgba(37, 99, 235, 0.25); color: #93c5fd;
+          padding: 3px 9px; border-radius: 999px; font-size: 12px;
+        }
+        #fvd-picker-banner button {
+          background: #2563eb; color: #fff; border: none; border-radius: 999px;
+          padding: 5px 11px; font: 600 12px/1 inherit; cursor: pointer;
+        }
+        #fvd-picker-banner button:hover { background: #1d4ed8; }
+        #fvd-picker-overlay-root, #fvd-picker-hover-box {
+          position: fixed; pointer-events: none; z-index: 2147483646;
+        }
+        #fvd-picker-overlay-root { inset: 0; }
+        #fvd-picker-hover-box {
+          display: none; border: 3px dashed #3b82f6; border-radius: 8px;
+          background: rgba(59, 130, 246, 0.14); box-sizing: border-box;
+        }
+        .fvd-picker-selected-box {
+          position: fixed; border: 3px solid #10b981; border-radius: 8px;
+          background: rgba(16, 185, 129, 0.16); box-sizing: border-box;
+          box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.35);
+        }
+        .fvd-picker-selected-box.resolving {
+          border-color: #f59e0b; background: rgba(245, 158, 11, 0.14);
+          box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
+        }
+        .fvd-picker-badge {
+          position: absolute; top: 8px; left: 8px;
+          background: #10b981; color: #fff; border-radius: 999px;
+          padding: 3px 9px; font: 700 12px/1.1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          box-shadow: 0 2px 8px rgba(0,0,0,0.35);
+        }
+        .fvd-picker-badge.resolving {
+          background: #f59e0b;
+        }
+      `;
+      (document.head || document.documentElement).appendChild(styleEl);
+    }
+
+    pickerShield = document.createElement('div');
+    pickerShield.id = 'fvd-picker-shield';
+    pickerShield.addEventListener('mousemove', onPickerMouseMove);
+    pickerShield.addEventListener('click', onPickerClick);
+    pickerShield.addEventListener('mousedown', blockPageEvent);
+    pickerShield.addEventListener('mouseup', blockPageEvent);
+    pickerShield.addEventListener('pointerdown', blockPageEvent);
+    pickerShield.addEventListener('pointerup', blockPageEvent);
+    pickerShield.addEventListener('auxclick', blockPageEvent);
+    pickerShield.addEventListener('contextmenu', blockPageEvent);
+    document.documentElement.appendChild(pickerShield);
+
+    pickerOverlayRoot = document.createElement('div');
+    pickerOverlayRoot.id = 'fvd-picker-overlay-root';
+    document.documentElement.appendChild(pickerOverlayRoot);
+
+    pickerHoverBox = document.createElement('div');
+    pickerHoverBox.id = 'fvd-picker-hover-box';
+    document.documentElement.appendChild(pickerHoverBox);
+
+    pickerBanner = document.createElement('div');
+    pickerBanner.id = 'fvd-picker-banner';
+    const hintSpan = document.createElement('span');
+    hintSpan.textContent = `🎯 ${pickerLabels.hint}`;
+    const countSpan = document.createElement('span');
+    countSpan.className = 'fvd-picker-banner-count';
+    countSpan.textContent = (pickerLabels.selected || '{n} selected').replace('{n}', String(getPickedPageItems().length)).replace('{count}', String(getPickedPageItems().length));
+    const doneBtn = document.createElement('button');
+    doneBtn.type = 'button';
+    doneBtn.textContent = pickerLabels.done || 'Done (Esc)';
+    doneBtn.addEventListener('click', () => stopPagePicker(true));
+    pickerBanner.appendChild(hintSpan);
+    pickerBanner.appendChild(countSpan);
+    pickerBanner.appendChild(doneBtn);
+    document.documentElement.appendChild(pickerBanner);
+
+    window.addEventListener('click', blockPageEvent, true);
+    window.addEventListener('auxclick', blockPageEvent, true);
+    window.addEventListener('mousedown', blockPageEvent, true);
+    window.addEventListener('pointerdown', blockPageEvent, true);
+    document.addEventListener('keydown', onPickerKeyDown, true);
+    window.addEventListener('scroll', renderPickerOverlays, true);
+    window.addEventListener('resize', renderPickerOverlays, true);
+
+    renderPickerOverlays();
+  }
+
+  function stopPagePicker(notify) {
+    pagePickerActive = false;
+    window.removeEventListener('click', blockPageEvent, true);
+    window.removeEventListener('auxclick', blockPageEvent, true);
+    window.removeEventListener('mousedown', blockPageEvent, true);
+    window.removeEventListener('pointerdown', blockPageEvent, true);
+    document.removeEventListener('keydown', onPickerKeyDown, true);
+    window.removeEventListener('scroll', renderPickerOverlays, true);
+    window.removeEventListener('resize', renderPickerOverlays, true);
+    if (pickerShield) { try { pickerShield.remove(); } catch (e) {} pickerShield = null; }
+    if (pickerBanner) { try { pickerBanner.remove(); } catch (e) {} pickerBanner = null; }
+    if (pickerOverlayRoot) { try { pickerOverlayRoot.remove(); } catch (e) {} pickerOverlayRoot = null; }
+    if (pickerHoverBox) { try { pickerHoverBox.remove(); } catch (e) {} pickerHoverBox = null; }
+    const styleEl = document.getElementById('fvd-picker-style');
+    if (styleEl) { try { styleEl.remove(); } catch (e) {} }
+    if (notify) {
+      notifyPickerSelection();
+    } else {
+      pickedPageVideos.clear();
+    }
   }
 
   globalThis.__FVD_HANDLE_MSG__ = handleContentMessage;

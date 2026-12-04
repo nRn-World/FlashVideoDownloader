@@ -1,9 +1,14 @@
-// Cloudflare Worker — Free-tier 1 download / 2 hours (survives extension reinstall)
+// Cloudflare Worker: Free tier 5 downloads / 24 hours (survives extension reinstall)
 // Dashboard: Workers & Pages → Create → paste this file. No KV bind required.
 //
 // After deploy, copy the workers.dev URL into FREE_RATE_LIMIT_API in license.js
+//
+// Note: caches.default is per data centre, so a user who changes network location
+// can get a fresh slot list. Treat this Worker as a speed bump, not as enforcement.
+// If the Free limit must hold for real, store the timestamps in KV or D1 instead.
 
-const WINDOW_MS = 2 * 60 * 60 * 1000;
+const FREE_DOWNLOAD_LIMIT = 5;
+const WINDOW_MS = 24 * 60 * 60 * 1000;
 
 function corsHeaders() {
   return {
@@ -47,27 +52,43 @@ export default {
 
     const id = await clientId(request);
     const cache = caches.default;
-    const cacheKey = new Request(new URL('/slot/' + id, request.url).toString(), { method: 'GET' });
+    const cacheKey = new Request(new URL('/slots/' + id, request.url).toString(), { method: 'GET' });
     const now = Date.now();
+    const cutoff = now - WINDOW_MS;
     const hit = await cache.match(cacheKey);
 
+    let stamps = [];
     if (hit) {
-      const started = parseInt(await hit.text(), 10);
-      if (Number.isFinite(started) && now - started < WINDOW_MS) {
-        const minutesRemaining = Math.max(1, Math.ceil((WINDOW_MS - (now - started)) / 60000));
-        return json({ allowed: false, minutesRemaining });
+      try {
+        const parsed = JSON.parse(await hit.text());
+        if (Array.isArray(parsed)) {
+          stamps = parsed.filter((ts) => Number.isFinite(ts) && ts > cutoff);
+        }
+      } catch (e) {
+        stamps = [];
       }
     }
 
+    if (stamps.length >= FREE_DOWNLOAD_LIMIT) {
+      const nextAllowedAt = Math.min(...stamps) + WINDOW_MS;
+      const minutesRemaining = Math.max(1, Math.ceil((nextAllowedAt - now) / 60000));
+      return json({ allowed: false, minutesRemaining, remaining: 0 });
+    }
+
+    stamps.push(now);
     await cache.put(
       cacheKey,
-      new Response(String(now), {
+      new Response(JSON.stringify(stamps), {
         headers: {
-          'Cache-Control': 'public, max-age=7200',
-          'Content-Type': 'text/plain'
+          'Cache-Control': 'public, max-age=86400',
+          'Content-Type': 'application/json'
         }
       })
     );
-    return json({ allowed: true, minutesRemaining: 0 });
+    return json({
+      allowed: true,
+      minutesRemaining: 0,
+      remaining: FREE_DOWNLOAD_LIMIT - stamps.length
+    });
   }
 };

@@ -355,6 +355,11 @@ async function clearStaleDnrRules() {
   } catch (e) {}
 }
 
+// Resolved by the startup sweep near the bottom of this file. A download that is still
+// running waits for it before adding its own referer rules, so a re-add can never race
+// the removal.
+let dnrStartupReady = Promise.resolve();
+
 // One host-scoped rule: force the site's Referer onto the request and turn the response
 // into an attachment. When tabId is given the rule only matches that tab.
 function mediaHeaderRule(host, refOrigin, filename, tabId) {
@@ -375,6 +380,91 @@ function mediaHeaderRule(host, refOrigin, filename, tabId) {
     action.requestHeaders = [{ header: 'referer', operation: 'set', value: refOrigin + '/' }];
   }
   return { priority: 1, action, condition };
+}
+
+// === Referer for the engine's own stream requests ===
+// The offscreen engine fetches playlists and segments itself, so those requests leave the
+// extension origin: fetch() cannot set Referer (forbidden header, dropped silently) and
+// MV3 cannot rewrite request headers with webRequest (see the note above), while Chrome
+// may stamp Origin: chrome-extension://<id> on the same request. A CDN whose token pins
+// the referer - txxx/ahcdn send "referer=none,.txxx.com,..." in the stream URL - answers
+// that with 403 even though the identical URL works from the page, so the stream fails
+// before a single segment arrives. A session DNR rule supplies the page Referer for
+// exactly the hosts of the download in flight. The engine reports hosts as it discovers
+// them, because segment hosts often differ from the playlist host.
+const streamRefererState = new Map(); // downloadId -> { hosts: Set, ids: [], catchAllId }
+
+function hostOfUrl(url) {
+  try { return new URL(url).host || ''; } catch (e) { return ''; }
+}
+
+async function addStreamRefererRules(downloadId, hosts, pageReferer) {
+  if (!downloadId || !dnrReady() || !Array.isArray(hosts) || !hosts.length) return 0;
+  if (!pageReferer || !/^https?:\/\//i.test(pageReferer)) return 0;
+  let refValue;
+  try { refValue = new URL(pageReferer).origin + '/'; } catch (e) { return 0; }
+  await dnrStartupReady;
+
+  let state = streamRefererState.get(downloadId);
+  if (!state) {
+    state = { hosts: new Set(), ids: [] };
+    streamRefererState.set(downloadId, state);
+  }
+
+  let added = 0;
+  for (const host of hosts) {
+    const key = String(host || '').trim().toLowerCase();
+    if (!key || state.hosts.has(key)) continue;
+    const id = await addDnrRule({
+      priority: 1,
+      action: {
+        type: 'modifyHeaders',
+        requestHeaders: [{ header: 'referer', operation: 'set', value: refValue }]
+      },
+      condition: {
+        requestDomains: [key],
+        resourceTypes: ['xmlhttprequest', 'media', 'other', 'object']
+      }
+    });
+    if (id) {
+      state.hosts.add(key);
+      state.ids.push(id);
+      added++;
+    }
+  }
+
+  // The media URL usually answers with a redirect to a token CDN on another host
+  // (txxx.com/get_file/... -> txxx.ahcdn.com, and segments can hop again), and a
+  // per-host rule cannot cover a host that is only known after the first response. One
+  // rule scoped by initiator covers every request this extension makes for as long as
+  // the download runs, redirects included.
+  if (!state.catchAllId) {
+    const catchAllId = await addDnrRule({
+      priority: 1,
+      action: {
+        type: 'modifyHeaders',
+        requestHeaders: [{ header: 'referer', operation: 'set', value: refValue }]
+      },
+      condition: {
+        initiatorDomains: [chrome.runtime.id],
+        resourceTypes: ['xmlhttprequest', 'media', 'other', 'object']
+      }
+    });
+    if (catchAllId) {
+      state.catchAllId = catchAllId;
+      state.ids.push(catchAllId);
+      added++;
+    }
+  }
+
+  return added;
+}
+
+async function releaseStreamRefererRules(downloadId) {
+  const state = streamRefererState.get(downloadId);
+  if (!state) return;
+  streamRefererState.delete(downloadId);
+  for (const id of state.ids) await removeDnrRule(id);
 }
 
 // === CORS unlock for page-context downloads ===
@@ -825,6 +915,7 @@ function completeTrackedDownload(extId) {
   ).catch((e) => console.warn('[FVD] history save:', e && e.message ? e.message : e));
   updateBadge();
   scheduleDownloadCleanup(extId);
+  pumpBatchQueue();
 
   // If Free user, open the download success partner page in a new tab
   if (typeof isProUser === 'function') {
@@ -846,6 +937,7 @@ function failTrackedDownload(extId, message) {
   emitDownloadProgress(dl);
   updateBadge();
   scheduleDownloadCleanup(extId);
+  pumpBatchQueue();
 }
 
 // Declared here and attached below only where the API exists: at top level on a
@@ -905,7 +997,8 @@ function handleChromeDownloadChanged(delta) {
           downloadId: extId,
           url: dl.url,
           filename: dl.filename,
-          pageReferer: dl.pageReferer || null
+          pageReferer: dl.pageReferer || null,
+          tabId: dl.tabId || null
         }).catch(() => {
           failTrackedDownload(extId, errText);
         });
@@ -1140,19 +1233,20 @@ async function purgeExpiredHistory() {
 try {
   purgeExpiredHistory();
   restoreActiveDownloads();
-  clearStaleDnrRules();
+  dnrStartupReady = clearStaleDnrRules().catch(() => {});
   chrome.action.setBadgeText({ text: '' }).catch(() => {});
 } catch(e) {}
 
 chrome.runtime.onInstalled.addListener((details) => {
   if (details.reason === 'install') {
+    // whatsNewSeen is deliberately left unset: a fresh install should see the
+    // one-time card for the version it installed and dismiss it itself.
     chrome.storage.local.set({
       useDefaultDownloadFolder: false,
       useCustomDirectory: false,
       askSaveEachTime: false,
       autoDelete24h: true,
-      showWelcomeTip: true,
-      whatsNewSeen: chrome.runtime.getManifest().version
+      showWelcomeTip: true
     });
     try {
       chrome.tabs.create({ url: chrome.runtime.getURL('welcome.html') });
@@ -1197,8 +1291,8 @@ function notifyRateLimit(minutesRemaining) {
 function notifyConcurrentLimit() {
   chrome.runtime.sendMessage({
     type: 'DOWNLOAD_LIMIT_REACHED',
-    message: 'Free users can only download 1 video at a time. Upgrade to Pro for 3 concurrent downloads.',
-    requiresUpgrade: true
+    message: 'Up to 2 videos download at the same time for maximum speed. Additional videos wait automatically in the background queue.',
+    requiresUpgrade: false
   }).catch(() => {});
 }
 
@@ -1250,11 +1344,14 @@ async function gateDownloadStart() {
   }
 }
 
-async function startHlsDownload(downloadId, playlistUrl, filename, pageReferer) {
+async function startHlsDownload(downloadId, playlistUrl, filename, pageReferer, tabId) {
   const gate = await gateDownloadStart();
   if (!gate.ok) return gate;
 
   registerDownloadReferer(playlistUrl, pageReferer);
+  // The engine requests as the extension origin, so the page Referer has to be supplied at
+  // the network layer before the first byte is asked for (see addStreamRefererRules).
+  await addStreamRefererRules(downloadId, [hostOfUrl(playlistUrl)], pageReferer);
 
   try {
     activeDownloads.set(downloadId, {
@@ -1273,7 +1370,8 @@ async function startHlsDownload(downloadId, playlistUrl, filename, pageReferer) 
         downloadId: downloadId,
         url: playlistUrl,
         filename: filename,
-        pageReferer: pageReferer || null
+        pageReferer: pageReferer || null,
+        tabId: tabId != null ? tabId : null
       });
     } catch (e) {
       // Fallback to direct download if offscreen not available
@@ -1530,7 +1628,8 @@ async function startGenericDownload(downloadId, fileUrl, filename, pageReferer, 
     totalDurationSec: 0, downloadedDurationSec: 0,
     totalDurationFormatted: '', downloadedDurationFormatted: '',
     error: null, totalBytes: 0,
-    pageReferer: pageReferer || null
+    pageReferer: pageReferer || null,
+    tabId: tabId || null
   };
   activeDownloads.set(downloadId, dlState);
   updateBadge();
@@ -1559,7 +1658,8 @@ async function startGenericDownload(downloadId, fileUrl, filename, pageReferer, 
       downloadId: downloadId,
       url: fileUrl,
       filename: filename,
-      pageReferer: pageReferer || null
+      pageReferer: pageReferer || null,
+      tabId: tabId || null
     });
   } catch (fallbackErr) {
     failTrackedDownload(downloadId, (fallbackErr && fallbackErr.message) || 'Download failed');
@@ -1570,7 +1670,9 @@ async function startGenericDownload(downloadId, fileUrl, filename, pageReferer, 
 
 // Parallel chunk downloader — routes to offscreen runChunkedDownload
 // threads=1: normal (single stream), threads=4: fast, threads=8: pro
-async function startChunkedDownload(downloadId, fileUrl, filename, pageReferer, threads, tabId) {
+// When preferOffscreenForFolder is true (batch download into a chosen folder), skip
+// browser-managed navigation/downloads so offscreen.js writes straight into the folder.
+async function startChunkedDownload(downloadId, fileUrl, filename, pageReferer, threads, tabId, preferOffscreenForFolder) {
   if (fileUrl && fileUrl.startsWith('blob:')) {
     return startGenericDownload(downloadId, fileUrl, filename, pageReferer, tabId);
   }
@@ -1584,7 +1686,8 @@ async function startChunkedDownload(downloadId, fileUrl, filename, pageReferer, 
     totalDurationSec: 0, downloadedDurationSec: 0,
     totalDurationFormatted: '', downloadedDurationFormatted: '',
     error: null, totalBytes: 0,
-    pageReferer: pageReferer || null
+    pageReferer: pageReferer || null,
+    tabId: tabId || null
   };
   activeDownloads.set(downloadId, dlState);
   updateBadge();
@@ -1592,18 +1695,25 @@ async function startChunkedDownload(downloadId, fileUrl, filename, pageReferer, 
 
   registerDownloadReferer(fileUrl, pageReferer);
 
-  // Primary: download through a page navigation so the browser sends the site's real
-  // Referer, which is the only thing a hotlink-protected CDN such as erome.com accepts.
-  // The injected Content-Disposition forces a save; chrome.downloads cannot set Referer
-  // and a normal MV3 extension cannot rewrite its own requests with webRequest.
-  if (await startPageNavDownload(downloadId, tabId, fileUrl, filename, pageReferer)) {
-    return { ok: true, status: 'started' };
-  }
+  if (preferOffscreenForFolder) {
+    try {
+      const h = new URL(fileUrl).host;
+      if (h) await addStreamRefererRules(downloadId, [h], pageReferer);
+    } catch (e) {}
+  } else {
+    // Primary: download through a page navigation so the browser sends the site's real
+    // Referer, which is the only thing a hotlink-protected CDN such as erome.com accepts.
+    // The injected Content-Disposition forces a save; chrome.downloads cannot set Referer
+    // and a normal MV3 extension cannot rewrite its own requests with webRequest.
+    if (await startPageNavDownload(downloadId, tabId, fileUrl, filename, pageReferer)) {
+      return { ok: true, status: 'started' };
+    }
 
-  // Path 2: the download manager with the DNR referer; the response is verified so an
-  // HTML interstitial is never kept. Then the offscreen engine as the last resort.
-  if (await startNativeDnrDownload(downloadId, fileUrl, filename, pageReferer)) {
-    return { ok: true, status: 'started' };
+    // Path 2: the download manager with the DNR referer; the response is verified so an
+    // HTML interstitial is never kept. Then the offscreen engine as the last resort.
+    if (await startNativeDnrDownload(downloadId, fileUrl, filename, pageReferer)) {
+      return { ok: true, status: 'started' };
+    }
   }
 
   try {
@@ -1614,7 +1724,8 @@ async function startChunkedDownload(downloadId, fileUrl, filename, pageReferer, 
       url: fileUrl,
       filename: filename,
       pageReferer: pageReferer || null,
-      threads: threads || 1
+      threads: threads || 1,
+      tabId: tabId || null
     });
   } catch (err) {
     console.warn('[FVD] Chunked offscreen failed, falling back to generic:', err && err.message);
@@ -1622,6 +1733,197 @@ async function startChunkedDownload(downloadId, fileUrl, filename, pageReferer, 
   }
 
   return { ok: true, status: 'started' };
+}
+
+// === Background Batch Download Queue ===
+// Lets the user pick multiple videos and download all of them in the background:
+// up to maxConcurrent run in parallel while the rest stay queued and start automatically
+// as each download finishes, fails, or is cancelled.
+const pendingBatchQueue = [];
+let pumpingBatchQueue = false;
+
+async function resolvePageUrlInBackgroundTab(pageUrl) {
+  if (!pageUrl || !/^https?:/i.test(pageUrl)) return null;
+  let tempTabId = null;
+  try {
+    const created = await chrome.tabs.create({ url: pageUrl, active: false });
+    tempTabId = created && created.id ? created.id : null;
+    if (!tempTabId) return null;
+    try { await chrome.tabs.update(tempTabId, { muted: true }); } catch (e) {}
+
+    const pickBestForTab = () => {
+      const mediaMap = tabMedia.get(tempTabId);
+      if (!mediaMap || mediaMap.size === 0) return null;
+      const items = Array.from(mediaMap.values()).filter((m) =>
+        m && m.url && /^https?:/i.test(m.url) &&
+        !isStreamingSegmentUrl(m.url) &&
+        !isPreviewMediaUrl(m.url) &&
+        !/html|text\/plain/i.test(m.contentType || '')
+      );
+      if (!items.length) return null;
+      const stream = items.find((m) =>
+        m.format === 'M3U8' || m.format === 'MPD' ||
+        /mpegurl|dash\+xml/i.test(m.contentType || '') ||
+        /\.m3u8(\?|#|$)/i.test(m.url) || /\.mpd(\?|#|$)/i.test(m.url)
+      );
+      if (stream) return stream;
+      // Prefer largest real video file (> 200 KB) over tiny stubs
+      const bigDirect = items
+        .filter((m) => (/\.(mp4|webm|mkv|mov|m4v)(\?|#|$)/i.test(m.url) || /^video\//i.test(m.contentType || '')) && (m.rawSize || 0) > 200 * 1024)
+        .sort((a, b) => (b.rawSize || 0) - (a.rawSize || 0));
+      if (bigDirect.length) return bigDirect[0];
+      const direct = items.find((m) => /\.(mp4|webm|mkv|mov|m4v)(\?|#|$)/i.test(m.url) || /^video\//i.test(m.contentType || ''));
+      return direct || null;
+    };
+
+    const deadline = Date.now() + 14000;
+    let firstSeenAt = 0;
+    let nudgedPlayer = false;
+    while (Date.now() < deadline) {
+      const found = pickBestForTab();
+      if (found) {
+        const isStreamOrBig = /\.(m3u8|mpd)(\?|#|$)/i.test(found.url) || (found.rawSize || 0) > 200 * 1024;
+        if (isStreamOrBig) return found;
+        if (!firstSeenAt) firstSeenAt = Date.now();
+        if (Date.now() - firstSeenAt >= 1500) return found;
+      } else if (!nudgedPlayer && Date.now() > deadline - 12000) {
+        nudgedPlayer = true;
+        ensureContentScript(tempTabId).catch(() => {});
+        // Nudge click-to-play / muted embed players so they request their .m3u8 / .mp4 stream
+        chrome.scripting.executeScript({
+          target: { tabId: tempTabId, allFrames: true },
+          func: () => {
+            try {
+              document.querySelectorAll('video').forEach((v) => {
+                try { v.muted = true; v.play().catch(() => {}); } catch (e) {}
+              });
+              const playBtn = document.querySelector(
+                '.vjs-big-play-button, .jw-icon-display, .plyr__control--overlaid, [class*="play-btn"], [class*="play-button"], button[aria-label*="Play" i]'
+              );
+              if (playBtn) try { playBtn.click(); } catch (e) {}
+            } catch (e) {}
+          }
+        }).catch(() => {});
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    return pickBestForTab();
+  } catch (e) {
+    return null;
+  } finally {
+    if (tempTabId != null) {
+      try { await chrome.tabs.remove(tempTabId); } catch (e) {}
+    }
+  }
+}
+
+async function dispatchBatchItem(msg) {
+  if (!msg || !msg.type) return { ok: false, status: 'error' };
+  let effectiveMsg = msg;
+  const looksLikeEmbedOrPage = msg.url && /^https?:/i.test(msg.url) &&
+    !/\.(?:m3u8|m3u|mpd|mp4|webm|m4v|mov|mkv|ts|flv|avi|mp3|m4a)(\?|#|$)/i.test(msg.url) &&
+    /\/(embed|watch|video|player|e)\b/i.test(msg.url);
+  if ((msg.needsBgResolve || looksLikeEmbedOrPage) && msg.url) {
+    const resolved = await resolvePageUrlInBackgroundTab(msg.url);
+    if (!resolved || !resolved.url) {
+      failTrackedDownload(msg.downloadId, 'Could not find a downloadable video on that page');
+      return { ok: false, status: 'error' };
+    }
+    const rUrl = resolved.url;
+    const lower = rUrl.toLowerCase();
+    const isDash = resolved.format === 'MPD' || lower.includes('.mpd');
+    const isHls = !isDash && (resolved.format === 'M3U8' || lower.includes('.m3u8') || lower.includes('.m3u'));
+    effectiveMsg = {
+      ...msg,
+      url: rUrl,
+      pageReferer: msg.url,
+      type: isDash ? 'START_DASH_DOWNLOAD' : (isHls ? 'START_HLS_DOWNLOAD' : 'START_CHUNKED_DOWNLOAD'),
+      needsBgResolve: false
+    };
+  }
+  const ref = resolvePageReferer(effectiveMsg);
+  if (effectiveMsg.type === 'START_HLS_DOWNLOAD') {
+    return startHlsDownload(effectiveMsg.downloadId, effectiveMsg.url, effectiveMsg.filename, ref, effectiveMsg.tabId);
+  }
+  if (effectiveMsg.type === 'START_DASH_DOWNLOAD') {
+    return startDashDownload(effectiveMsg.downloadId, effectiveMsg.url, effectiveMsg.filename, ref);
+  }
+  if (effectiveMsg.type === 'START_BLOB_DOWNLOAD') {
+    return startBlobDownload(effectiveMsg.downloadId, effectiveMsg.tabId, effectiveMsg.url, effectiveMsg.filename);
+  }
+  if (effectiveMsg.type === 'START_GENERIC_DOWNLOAD') {
+    return startGenericDownload(effectiveMsg.downloadId, effectiveMsg.url, effectiveMsg.filename, ref, effectiveMsg.tabId);
+  }
+  return startChunkedDownload(
+    effectiveMsg.downloadId,
+    effectiveMsg.url,
+    effectiveMsg.filename,
+    ref,
+    effectiveMsg.threads || 1,
+    effectiveMsg.tabId,
+    effectiveMsg.preferOffscreenForFolder === true
+  );
+}
+
+async function pumpBatchQueue() {
+  if (pumpingBatchQueue || pendingBatchQueue.length === 0) return;
+  pumpingBatchQueue = true;
+  try {
+    while (pendingBatchQueue.length > 0) {
+      if (!(await canStartNewDownload())) break;
+      const next = pendingBatchQueue.shift();
+      if (!next || !next.downloadId) continue;
+      const tracked = activeDownloads.get(next.downloadId);
+      if (tracked && tracked.status === 'cancelled') continue;
+
+      let res = null;
+      try {
+        res = await dispatchBatchItem(next);
+      } catch (e) {
+        res = { ok: false, status: 'error' };
+      }
+
+      if (res && (res.status === 'rate_limited' || res.status === 'terms_required')) {
+        // Stop pumping and clear the queued entry that could not start
+        activeDownloads.delete(next.downloadId);
+        while (pendingBatchQueue.length > 0) {
+          const rest = pendingBatchQueue.shift();
+          if (rest && rest.downloadId) activeDownloads.delete(rest.downloadId);
+        }
+        persistActiveDownloads();
+        updateBadge();
+        break;
+      }
+      if (res && res.status === 'concurrent_limit') {
+        // Put back at the front and wait for an active slot to free up
+        pendingBatchQueue.unshift(next);
+        break;
+      }
+    }
+  } finally {
+    pumpingBatchQueue = false;
+  }
+}
+
+async function findTabForPage(pageReferer) {
+  if (!pageReferer) return null;
+  let target;
+  try { target = new URL(pageReferer); } catch (e) { return null; }
+  try {
+    const tabs = await chrome.tabs.query({});
+    let sameOriginTabId = null;
+    for (const tab of tabs || []) {
+      try {
+        const u = new URL(tab.url || '');
+        if (u.origin === target.origin && tab.id != null) {
+          if (u.pathname === target.pathname) return tab.id;
+          if (sameOriginTabId == null) sameOriginTabId = tab.id;
+        }
+      } catch (e) {}
+    }
+    return sameOriginTabId;
+  } catch (e) {}
+  return null;
 }
 
 function resolvePageReferer(message) {
@@ -1719,12 +2021,67 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     sendResponse({ status: 'ok' });
   }
+  // From offscreen.js: hosts discovered while downloading (segments, AES keys). Each of
+  // them gets the page Referer before the engine requests it.
+  else if (message.type === 'STREAM_REFERER_HOSTS') {
+    addStreamRefererRules(message.downloadId, message.hosts, message.pageReferer)
+      .then((added) => sendResponse({ added: added || 0 }))
+      .catch(() => sendResponse({ added: 0 }));
+    return true;
+  }
+  // From offscreen.js: the media URL answered 403 because it redirects to a token CDN on
+  // a host no rule covers yet. Take the redirect here (the 403 is expected and harmless),
+  // read the URL it lands on and cover that host, so the engine's retry can succeed.
+  else if (message.type === 'RESOLVE_STREAM_HOST') {
+    (async () => {
+      let ok = false;
+      try {
+        if (message.url && /^https?:\/\//i.test(message.url)) {
+          const res = await fetch(message.url, { redirect: 'follow', cache: 'no-store', credentials: 'include' });
+          let host = '';
+          try { host = new URL(res.url).host; } catch (e) {}
+          if (host && res.url !== message.url) {
+            await addStreamRefererRules(message.downloadId, [host], message.pageReferer);
+            ok = true;
+          }
+        }
+      } catch (e) {
+        console.warn('[FVD] RESOLVE_STREAM_HOST:', e && e.message ? e.message : e);
+      }
+      sendResponse({ ok: ok });
+    })();
+    return true;
+  }
+  // From offscreen.js: a playlist or AES key refused by the engine's own request is
+  // read once in the page context, where the site's cookies are first-party.
+  else if (message.type === 'PAGE_FETCH_RESOURCE') {
+    (async () => {
+      try {
+        let tabId = message.tabId;
+        if (tabId == null) tabId = await findTabForPage(message.pageReferer);
+        if (tabId == null) {
+          sendResponse({ ok: false, error: 'No page to fetch from' });
+          return;
+        }
+        await ensureContentScript(tabId);
+        const res = await chrome.tabs.sendMessage(tabId, {
+          type: 'FETCH_PAGE_RESOURCE',
+          url: message.url,
+          mode: message.mode || 'text'
+        }, { frameId: 0 });
+        sendResponse(res || { ok: false, error: 'No response from the page' });
+      } catch (e) {
+        sendResponse({ ok: false, error: e && e.message ? e.message : 'Page fetch failed' });
+      }
+    })();
+    return true;
+  }
   else if (message.type === 'START_HLS_DOWNLOAD') {
     if (fvdIsBlockedUrl(message.url)) {
       sendResponse({ status: 'blocked' });
       return;
     }
-    startHlsDownload(message.downloadId, message.url, message.filename, resolvePageReferer(message))
+    startHlsDownload(message.downloadId, message.url, message.filename, resolvePageReferer(message), message.tabId)
       .then((result) => sendResponse(result || { status: 'started' }))
       .catch(() => sendResponse({ status: 'error' }));
     return true;
@@ -1767,6 +2124,51 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     startBlobDownload(message.downloadId, message.tabId, message.url, message.filename)
       .then((result) => sendResponse(result || { status: 'started' }))
       .catch(() => sendResponse({ status: 'error' }));
+    return true;
+  }
+  else if (message.type === 'START_BATCH_DOWNLOAD') {
+    (async () => {
+      try {
+        if (typeof termsAcceptanceRequired === 'function' && await termsAcceptanceRequired()) {
+          notifyTermsRequired();
+          sendResponse({ ok: false, status: 'terms_required' });
+          return;
+        }
+        const rawItems = Array.isArray(message.items) ? message.items : [];
+        const validItems = rawItems.filter((it) => it && it.url && it.downloadId && !fvdIsBlockedUrl(it.url));
+        if (validItems.length === 0) {
+          sendResponse({ ok: false, status: 'empty' });
+          return;
+        }
+        for (const it of validItems) {
+          if (!activeDownloads.has(it.downloadId)) {
+            activeDownloads.set(it.downloadId, {
+              id: it.downloadId,
+              url: it.url,
+              filename: it.filename || 'video.mp4',
+              status: 'queued',
+              completed: 0,
+              total: 1,
+              percent: 0,
+              totalDurationSec: 0,
+              downloadedDurationSec: 0,
+              totalDurationFormatted: '',
+              downloadedDurationFormatted: '',
+              error: null,
+              totalBytes: 0,
+              pageReferer: resolvePageReferer(it)
+            });
+          }
+          pendingBatchQueue.push(it);
+        }
+        persistActiveDownloads();
+        updateBadge();
+        pumpBatchQueue();
+        sendResponse({ ok: true, status: 'started', count: validItems.length });
+      } catch (e) {
+        sendResponse({ ok: false, status: 'error' });
+      }
+    })();
     return true;
   }
   // From popup: get all download states
@@ -1828,6 +2230,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
       }
 
+      // A stream that ended, failed or was cancelled no longer needs its referer rules.
+      if (['completed', 'error', 'cancelled'].indexOf(message.state.status) !== -1) {
+        releaseStreamRefererRules(message.state.id);
+        pumpBatchQueue();
+      }
+
       // Update badge with percentage
       if (message.state.status === 'downloading' && message.state.percent) {
         chrome.action.setBadgeText({ text: `${message.state.percent}%` });
@@ -1849,6 +2257,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   // From offscreen.js: download completed, save to history
   else if (message.type === 'OFFSCREEN_DOWNLOAD_COMPLETE') {
+    releaseStreamRefererRules(message.downloadId);
     if (FVD_DL_API) {
       saveDownloadToHistory({
         filename: message.filename, url: message.url,
@@ -1898,6 +2307,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   else if (message.type === 'CANCEL_DOWNLOAD') {
     (async () => {
+      const qIdx = pendingBatchQueue.findIndex((it) => it && it.downloadId === message.downloadId);
+      if (qIdx !== -1) pendingBatchQueue.splice(qIdx, 1);
       const dl = activeDownloads.get(message.downloadId);
       if (dl) {
         dl.status = 'cancelled';
@@ -1907,14 +2318,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         updateBadge();
         await forwardToOffscreen('CANCEL_OFFSCREEN_DOWNLOAD', message.downloadId);
       }
+      pumpBatchQueue();
       sendResponse({ status: 'cancelled' });
     })();
     return true;
   }
   else if (message.type === 'REMOVE_DOWNLOAD_ENTRY') {
+    const qIdx = pendingBatchQueue.findIndex((it) => it && it.downloadId === message.downloadId);
+    if (qIdx !== -1) pendingBatchQueue.splice(qIdx, 1);
     activeDownloads.delete(message.downloadId);
     persistActiveDownloads();
     updateBadge();
+    pumpBatchQueue();
     sendResponse({ status: 'removed' });
   }
 });
@@ -1950,9 +2365,24 @@ function fvdEnsureContextMenu() {
   chrome.contextMenus.create(fvdMenuSpec(), () => void chrome.runtime.lastError);
 }
 
-chrome.runtime.onInstalled.addListener(fvdCreateContextMenu);
-if (chrome.runtime.onStartup) chrome.runtime.onStartup.addListener(fvdCreateContextMenu);
+function fvdConfigureSidePanel() {
+  if (chrome.sidePanel && typeof chrome.sidePanel.setPanelBehavior === 'function') {
+    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  fvdCreateContextMenu();
+  fvdConfigureSidePanel();
+});
+if (chrome.runtime.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    fvdCreateContextMenu();
+    fvdConfigureSidePanel();
+  });
+}
 fvdEnsureContextMenu();
+fvdConfigureSidePanel();
 
 if (chrome.contextMenus) chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== FVD_CTX_ID || !tab) return;
@@ -1984,8 +2414,12 @@ if (chrome.contextMenus) chrome.contextMenus.onClicked.addListener(async (info, 
       }
     } catch (e) { res = { ok: false }; }
   }
-  // Nothing usable, or terms/limit gate refused: show the popup, which explains and lets the user pick
+  // Nothing usable, or terms/limit gate refused: show the panel/popup, which explains and lets the user pick
   if (!res || res.ok === false || (res.status && res.status !== 'started')) {
-    try { await chrome.action.openPopup(); } catch (e) {}
+    if (chrome.sidePanel && typeof chrome.sidePanel.open === 'function') {
+      try { await chrome.sidePanel.open({ tabId }); } catch (e) {}
+    } else {
+      try { await chrome.action.openPopup(); } catch (e) {}
+    }
   }
 });

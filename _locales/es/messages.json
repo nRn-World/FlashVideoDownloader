@@ -293,11 +293,11 @@
   "dashNotSupported": {
     "message": "La descarga DASH/MPD aún no está disponible. Prueba un enlace M3U8 o MP4 directo."
   },
-  "featureHourlyDownloads": {
-    "message": "Descargas cada {hours} horas"
+  "featureDailyDownloads": {
+    "message": "Descargas gratuitas por día"
   },
-  "limitOnePerHour": {
-    "message": "1"
+  "limitPerDay": {
+    "message": "5"
   },
   "alreadyHaveLicense": {
     "message": "¿Ya tienes una clave de licencia?"
@@ -306,13 +306,13 @@
     "message": "Tras pagar en Ko-fi, pega la clave de la página de agradecimiento."
   },
   "proHook": {
-    "message": "Gratis está limitado a 1 descarga de vídeo cada {hours} horas."
+    "message": "Gratis incluye 5 descargas al día."
   },
   "rateLimitTitle": {
     "message": "Límite de descargas alcanzado"
   },
   "rateLimitMessagePlural": {
-    "message": "Los usuarios gratuitos pueden descargar 1 vídeo cada {hours} horas. Podrás descargar de nuevo en {time}."
+    "message": "Has usado las descargas gratuitas de hoy (5 al día). Próxima descarga gratuita en {time}."
   },
   "rateLimitProPitch": {
     "message": "⚡ Pasa a Pro para descargas ilimitadas — sin esperas."
@@ -399,7 +399,7 @@
     "message": "Pásate a Pro — descargas ilimitadas"
   },
   "adProText": {
-    "message": "La versión gratuita está limitada a 1 descarga cada {hours} horas. Pro elimina el límite y este anuncio."
+    "message": "Gratis incluye 5 descargas al día. Pro elimina el límite y este anuncio."
   },
   "adTipTitle": {
     "message": "Apoya al desarrollador"

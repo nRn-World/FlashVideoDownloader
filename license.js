@@ -1,14 +1,14 @@
-﻿// Flash Video Downloader - License & Pro Feature Manager (v3.5.0)
+// Flash Video Downloader - License & Pro Feature Manager (v3.5.0)
 
 const LICENSE_STORAGE_KEY = 'fvd_pro_license';
 const PRO_STATUS_KEY = 'fvd_pro_status';
 const DOWNLOAD_TIMESTAMPS_KEY = 'fvd_download_timestamps';
 
-// Free tier: 1 download per rolling window. Change FREE_RATE_WINDOW_HOURS and the
-// whole product follows: the UI copy reads {hours} from this value, and both the
-// popup and background.js use the derived constants below.
-const FREE_DOWNLOAD_LIMIT = 1;
-const FREE_RATE_WINDOW_HOURS = 2;
+// Free tier: 5 downloads in a rolling 24 hour window. Change the two constants and
+// the whole product follows: the UI copy reads {count} and {hours} from them, and
+// both the popup and background.js use the derived constants below.
+const FREE_DOWNLOAD_LIMIT = 5;
+const FREE_RATE_WINDOW_HOURS = 24;
 const FREE_RATE_WINDOW_MINUTES = FREE_RATE_WINDOW_HOURS * 60;
 const FREE_RATE_WINDOW_MS = FREE_RATE_WINDOW_HOURS * 60 * 60 * 1000;
 
@@ -175,25 +175,27 @@ async function getFeatureLimits() {
   if (proStatus.isPro) {
     return {
       tier: 'pro',
-      concurrentDownloads: 3,
+      concurrentDownloads: 2,
       historyLimit: -1,
       canExportHistory: false,
-      canBatchDownload: false,
+      canBatchDownload: true,
+      maxBatchSelect: 50,
       canUseFilenameTemplates: false,
       canPickQuality: false,
-      downloadsPerHour: -1
+      downloadsPerDay: -1
     };
   }
 
   return {
     tier: 'free',
-    concurrentDownloads: 1,
+    concurrentDownloads: 2,
     historyLimit: 10,
     canExportHistory: false,
-    canBatchDownload: false,
+    canBatchDownload: true,
+    maxBatchSelect: FREE_DOWNLOAD_LIMIT,
     canUseFilenameTemplates: false,
     canPickQuality: false,
-    downloadsPerHour: FREE_DOWNLOAD_LIMIT
+    downloadsPerDay: FREE_DOWNLOAD_LIMIT
   };
 }
 
@@ -278,13 +280,12 @@ async function canStartDownload() {
     }
 
     const { now, timestamps } = await readActiveTimestamps();
-    await writeActiveTimestamps(timestamps);
 
     if (timestamps.length >= FREE_DOWNLOAD_LIMIT) {
       return rateLimitDenied(now, timestamps);
     }
 
-    return { allowed: true, tier: 'free' };
+    return { allowed: true, tier: 'free', remaining: FREE_DOWNLOAD_LIMIT - timestamps.length };
   } catch (e) {
     console.warn('[FVD License] Rate limit check failed:', e);
     return {

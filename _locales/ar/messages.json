@@ -293,11 +293,11 @@
   "dashNotSupported": {
     "message": "تنزيل DASH/MPD غير مدعوم بعد. جرّب رابط M3U8 أو MP4 مباشر."
   },
-  "featureHourlyDownloads": {
-    "message": "التنزيلات كل {hours} ساعات"
+  "featureDailyDownloads": {
+    "message": "تنزيلات مجانية يوميًا"
   },
-  "limitOnePerHour": {
-    "message": "1"
+  "limitPerDay": {
+    "message": "5"
   },
   "alreadyHaveLicense": {
     "message": "هل لديك مفتاح ترخيص؟"
@@ -306,13 +306,13 @@
     "message": "بعد الدفع عبر Ko-fi الصق المفتاح من صفحة الشكر."
   },
   "proHook": {
-    "message": "الحساب المجاني محدود بتنزيل فيديو واحد كل {hours} ساعات."
+    "message": "النسخة المجانية تتضمن 5 تنزيلات يوميًا."
   },
   "rateLimitTitle": {
     "message": "تم بلوغ حد التنزيل"
   },
   "rateLimitMessagePlural": {
-    "message": "يمكن للمستخدمين المجانيين تنزيل فيديو واحد كل {hours} ساعات. يمكنك التنزيل مرة أخرى خلال {time}."
+    "message": "لقد استخدمت تنزيلات اليوم المجانية (5 يوميًا). التنزيل المجاني التالي خلال {time}."
   },
   "rateLimitProPitch": {
     "message": "⚡ ترقَّ إلى Pro لتنزيلات غير محدودة — بدون انتظار!"
@@ -399,7 +399,7 @@
     "message": "ترقَّ إلى Pro — تنزيلات غير محدودة"
   },
   "adProText": {
-    "message": "النسخة المجانية محدودة بتنزيل واحد كل {hours} ساعات. يزيل Pro هذا الحد وهذا الإعلان."
+    "message": "النسخة المجانية تتضمن 5 تنزيلات يوميًا. يزيل Pro هذا الحد وهذا الإعلان."
   },
   "adTipTitle": {
     "message": "ادعم المطوّر"

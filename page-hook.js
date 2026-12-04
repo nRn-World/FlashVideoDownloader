@@ -21,7 +21,7 @@
   }
 
   function report(url, meta) {
-    if (!looksLikeMediaUrl(url) && !(meta && meta.rawCipher)) return;
+    if (!looksLikeMediaUrl(url) && !(meta && (meta.rawCipher || meta.sniffed))) return;
     try {
       globalThis.postMessage({
         source: 'FVD_PAGE_HOOK',
@@ -282,17 +282,45 @@
     }
   } catch (e) {}
 
+  // Some platforms serve the playlist from a URL with no .m3u8 suffix and a plain
+  // text content type, which the header based sniffer in the worker cannot see. Read
+  // the body of small text responses only and look for the playlist signature.
+  function isPlaylistBody(text) {
+    return typeof text === 'string' && text.slice(0, 64).trimStart().startsWith('#EXTM3U');
+  }
+  function sniffPlaylistResponse(res, url) {
+    try {
+      if (!res || !res.ok || typeof res.clone !== 'function') return;
+      if (looksLikeMediaUrl(url)) return;
+      const headers = res.headers;
+      const ct = String((headers && headers.get('content-type')) || '').toLowerCase();
+      const len = Number((headers && headers.get('content-length')) || 0);
+      if (len > 400000) return;
+      if (ct && !/text\/plain|x-mpegurl|apple\.mpegurl|octet-stream/i.test(ct)) return;
+      res.clone().text().then((body) => {
+        if (isPlaylistBody(body)) report(url, { kind: 'hls', quality: 'HLS', sniffed: true });
+      }).catch(() => {});
+    } catch (e) {}
+  }
+
   // Live capture while the user watches (survives service-worker sleep)
   try {
     const origFetch = globalThis.fetch;
     if (typeof origFetch === 'function') {
       globalThis.fetch = function (...args) {
+        let url = '';
         try {
           const req = args[0];
-          const url = typeof req === 'string' ? req : (req && req.url);
+          url = typeof req === 'string' ? req : ((req && req.url) || '');
           if (url) report(url);
         } catch (e) {}
-        return origFetch.apply(this, args);
+        const pending = origFetch.apply(this, args);
+        try {
+          if (url && pending && typeof pending.then === 'function') {
+            return pending.then((res) => { sniffPlaylistResponse(res, url); return res; });
+          }
+        } catch (e) {}
+        return pending;
       };
     }
   } catch (e) {}
@@ -304,6 +332,22 @@
         if (url) report(String(url));
       } catch (e) {}
       return origOpen.call(this, method, url, ...rest);
+    };
+
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.send = function (...args) {
+      try {
+        this.addEventListener('load', () => {
+          try {
+            if (this.responseType && this.responseType !== 'text') return;
+            const text = this.responseText;
+            if (isPlaylistBody(text) && this.responseURL) {
+              report(this.responseURL, { kind: 'hls', quality: 'HLS', sniffed: true });
+            }
+          } catch (e) {}
+        });
+      } catch (e) {}
+      return origSend.apply(this, args);
     };
   } catch (e) {}
 

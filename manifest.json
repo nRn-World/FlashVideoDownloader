@@ -3,7 +3,7 @@
   "default_locale": "en",
   "name": "__MSG_appName__",
   "short_name": "__MSG_appShortName__",
-  "version": "3.5.7",
+  "version": "3.7.2",
   "description": "__MSG_appDescription__",
   "author": "nRn World",
   "homepage_url": "https://nrn-world.github.io/FlashVideoDownloader/",
@@ -16,7 +16,8 @@
     "storage",
     "tabs",
     "offscreen",
-    "contextMenus"
+    "contextMenus",
+    "sidePanel"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -24,8 +25,10 @@
   "background": {
     "service_worker": "background.js"
   },
+  "side_panel": {
+    "default_path": "popup.html"
+  },
   "action": {
-    "default_popup": "popup.html",
     "default_title": "__MSG_appName__",
     "default_icon": {
       "16": "icons/icon16.png",

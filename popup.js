@@ -118,6 +118,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   let currentLang = 'en'; // Default English
   let allMedia = [];
   let currentFilter = 'all';
+  // Whether a fixed folder ("Choose folder on computer") is set. A download click has to
+  // know it before any await: with a fixed folder a stream is saved silently there, and
+  // without one the destination is chosen before the download starts.
+  let fixedSaveFolderActive = false;
   let currentSearch = '';
   let activeTabId = null;
   let activeTabUrl = null;
@@ -130,6 +134,21 @@ document.addEventListener('DOMContentLoaded', async () => {
   const txtConfirmDesc = document.getElementById('txt-confirm-desc');
   const btnConfirmYes = document.getElementById('btn-confirm-yes');
   const btnConfirmNo = document.getElementById('btn-confirm-no');
+
+  // Batch multi-select & on-page video picker state
+  const btnToggleSelect = document.getElementById('btn-toggle-select');
+  const btnPickOnPage = document.getElementById('btn-pick-on-page');
+  const batchActionBar = document.getElementById('batch-action-bar');
+  const btnBatchSelectAll = document.getElementById('btn-batch-select-all');
+  const txtBatchCount = document.getElementById('txt-batch-count');
+  const btnBatchClear = document.getElementById('btn-batch-clear');
+  const btnBatchDownload = document.getElementById('btn-batch-download');
+  let selectMode = false;
+  let pagePickerActive = false;
+  let lastFilteredItems = [];
+  const getMaxBatchSelect = () => (isProActive ? 50 : (typeof FREE_DOWNLOAD_LIMIT === 'number' ? FREE_DOWNLOAD_LIMIT : 5));
+  const selectedMediaMap = new Map(); // url -> media item
+  const liveBatchDirHandles = new Map(); // downloadId -> FileSystemDirectoryHandle (live in Side Panel)
 
   // Pro status
   let isProActive = false;
@@ -167,7 +186,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   const HIDE_ADS_WHILE_OFFER_SHOWN = false;
 
   const CHECKOUT_URL = 'https://ko-fi.com/s/72a48b875e';
-  const STORE_REVIEWS_URL = 'https://chromewebstore.google.com/detail/blbajmihakahbldejkginpccillhakdg/reviews';
+  const STORE_REVIEWS_URL = 'https://chromewebstore.google.com/detail/flash-video-downloader/blbajmihakahbldejkginpccillhakdg/reviews';
   const REVIEW_MILESTONES = [1, 5, 10];
   let reviewPromptShowing = false;
   let currentReviewMilestone = null;
@@ -219,7 +238,9 @@ document.addEventListener('DOMContentLoaded', async () => {
           // Ready to download
           rateLimitStatusEl.classList.remove('hidden');
           rateLimitStatusEl.classList.add('ready');
-          rateLimitStatusText.textContent = '✅ ' + t('rateLimitReady');
+          rateLimitStatusText.textContent = '✅ ' + (check.remaining == null
+            ? t('rateLimitReady')
+            : t('rateLimitRemaining').replace('{count}', String(check.remaining)));
         } else if (check.reason === 'rate_limit' && check.minutesRemaining) {
           // Rate limited
           rateLimitStatusEl.classList.remove('hidden');
@@ -626,7 +647,23 @@ document.addEventListener('DOMContentLoaded', async () => {
   await initializeProStatus();
 
   // Instant push update — listen to OFFSCREEN_PROGRESS via background echo
-  chrome.runtime.onMessage.addListener((msg) => {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg && msg.type === 'SAVE_BLOB_TO_CHOSEN_FOLDER' && msg.downloadId && msg.blobUrl) {
+      const dirHandle = liveBatchDirHandles.get(msg.downloadId);
+      if (!dirHandle) return false;
+      (async () => {
+        try {
+          const blob = await fetch(msg.blobUrl).then((r) => r.blob());
+          const ok = await fvdWriteBlobToFolder(dirHandle, blob, msg.filename || 'video.mp4');
+          if (ok) liveBatchDirHandles.delete(msg.downloadId);
+          sendResponse({ ok: !!ok });
+        } catch (e) {
+          console.warn('[FVD] Side Panel folder write failed:', e && e.message ? e.message : e);
+          sendResponse({ ok: false });
+        }
+      })();
+      return true;
+    }
     if (msg.type === 'OFFSCREEN_PROGRESS' && msg.state) {
       const dl = msg.state;
       // update card immediately if visible
@@ -649,6 +686,35 @@ document.addEventListener('DOMContentLoaded', async () => {
     } else if (msg.type === 'TERMS_ACCEPTANCE_REQUIRED') {
       // Background refused a start because the terms are not accepted yet.
       requireTermsAcceptance();
+    } else if (msg.type === 'PAGE_PICKER_SELECTION_CHANGED') {
+      pagePickerActive = !!msg.active;
+      const picked = Array.isArray(msg.items) ? msg.items : [];
+      const pickedUrls = new Set(picked.map((it) => it && it.url).filter(Boolean));
+      for (const [u, entry] of Array.from(selectedMediaMap.entries())) {
+        if (entry && entry._fromPagePicker && !pickedUrls.has(u)) {
+          selectedMediaMap.delete(u);
+        }
+      }
+      // Remove stale temporary/deselected page-picker entries from allMedia so resolving
+      // a page link into its real stream URL never leaves a duplicate card behind.
+      let listChanged = false;
+      const beforeLen = allMedia.length;
+      allMedia = allMedia.filter((m) => !(m && m._fromPagePicker && !pickedUrls.has(m.url)));
+      if (allMedia.length !== beforeLen) listChanged = true;
+
+      for (const it of picked) {
+        if (!it || !it.url) continue;
+        if (selectedMediaMap.size >= getMaxBatchSelect() && !selectedMediaMap.has(it.url)) break;
+        selectedMediaMap.set(it.url, { ...it, _fromPagePicker: true });
+        if (!allMedia.some((m) => m && m.url === it.url)) {
+          allMedia.push({ ...it, _fromPagePicker: true, discoveredAt: Date.now() });
+          listChanged = true;
+        }
+      }
+      if (listChanged || selectMode) {
+        renderList();
+      }
+      updateBatchUI();
     }
   });
 
@@ -659,6 +725,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (chkAutoDelete) chkAutoDelete.checked = stored.autoDelete24h !== false;
   const hasSavedFolder = stored.useDefaultDownloadFolder === true && stored.useCustomDirectory === true;
   if (chkAskEachTime) chkAskEachTime.checked = stored.askSaveEachTime === true && !hasSavedFolder;
+  fixedSaveFolderActive = hasSavedFolder;
   updateSelectedFolderLabel(hasSavedFolder ? (stored.customDirectoryName || '') : '');
   updateRateLimitStatus();
 
@@ -672,6 +739,72 @@ document.addEventListener('DOMContentLoaded', async () => {
     fixedLocationOptions.classList.toggle('hidden', chkAskEachTime.checked);
   }
   updateFolderOptionsVisibility();
+
+  // In Chrome Side Panel the native Save As dialog stays alive on click, so stream
+  // downloads can ask where to save BEFORE fetching any segments — with no extra window.
+  async function pickSaveFileForDownload(suggestedName) {
+    if (typeof window.showSaveFilePicker !== 'function') {
+      return { status: 'unsupported', handle: null };
+    }
+    const safeName = (suggestedName || 'video.mp4').replace(/[/\\?%*:|"<>]/g, '_');
+    const extMatch = safeName.match(/\.([a-z0-9]{2,5})$/i);
+    const ext = extMatch ? '.' + extMatch[1].toLowerCase() : '.mp4';
+    const acceptMap = {
+      '.mp4': { 'video/mp4': ['.mp4'] },
+      '.webm': { 'video/webm': ['.webm'] },
+      '.mkv': { 'video/x-matroska': ['.mkv'] },
+      '.mov': { 'video/quicktime': ['.mov'] },
+      '.m4a': { 'audio/mp4': ['.m4a'] },
+      '.mp3': { 'audio/mpeg': ['.mp3'] },
+      '.ts': { 'video/mp2t': ['.ts'] }
+    };
+    const accept = acceptMap[ext] || { 'video/mp4': ['.mp4'] };
+    try {
+      const handle = await window.showSaveFilePicker({
+        id: 'fvd-video-save',
+        suggestedName: safeName,
+        types: [{ description: 'Video', accept }]
+      });
+      return { status: 'picked', handle };
+    } catch (e) {
+      if (e && e.name === 'AbortError') {
+        return { status: 'cancelled', handle: null };
+      }
+      console.warn('[FVD] Save file picker failed:', e && e.message ? e.message : e);
+      return { status: 'failed', handle: null };
+    }
+  }
+
+  // Settings: pick the folder every download is saved in directly via the native dialog.
+  async function pickFixedDownloadFolder() {
+    if (typeof window.showDirectoryPicker !== 'function') return;
+    let handle = null;
+    try {
+      handle = await window.showDirectoryPicker({ id: 'fvd-video-folder', mode: 'readwrite' });
+    } catch (e) {
+      if (e && e.name !== 'AbortError') {
+        console.warn('[FVD] Directory picker failed:', e && e.message ? e.message : e);
+      }
+      return;
+    }
+    if (!handle) return;
+    try {
+      await fvdSaveDirectoryHandle(handle);
+      await chrome.storage.local.set({
+        useDefaultDownloadFolder: true,
+        useCustomDirectory: true,
+        customDirectoryName: handle.name || '',
+        askSaveEachTime: false
+      });
+      fixedSaveFolderActive = true;
+      if (chkAskEachTime) chkAskEachTime.checked = false;
+      updateFolderOptionsVisibility();
+      updateSelectedFolderLabel(handle.name || '');
+    } catch (e) {
+      console.warn('[FVD] Could not save selected folder:', e && e.message ? e.message : e);
+    }
+  }
+
 
   // Firefox for Android has no downloads API (platform.js). No folder can be chosen
   // there - the browser saves the file itself - so the controls are replaced by a line
@@ -695,7 +828,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     const raw = (i18n[currentLang] && i18n[currentLang][key]) || i18n['en'][key] || key;
     // {hours} always reflects the real free-tier window (FREE_RATE_WINDOW_HOURS in
     // license.js), so the copy can never drift away from what the code enforces.
-    return String(raw).replace('{hours}', String(FREE_RATE_WINDOW_HOURS));
+    return String(raw)
+      .replace('{count}', String(FREE_DOWNLOAD_LIMIT))
+      .replace('{hours}', String(FREE_RATE_WINDOW_HOURS));
   }
 
   function isRestrictedTabUrl(url) {
@@ -832,6 +967,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById('tab-all-text').textContent = t('all');
     document.getElementById('tab-video-text').textContent = t('video');
     document.getElementById('tab-stream-text').textContent = t('stream');
+    updateBatchUI();
     document.getElementById('txt-empty-title').textContent = t('noVideosTitle');
     document.getElementById('txt-empty-desc').textContent = t('noVideosDesc');
     document.getElementById('txt-loading').textContent = t('loading');
@@ -1134,7 +1270,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       resumeBtn.textContent = '▶';
       ctrlBox.appendChild(resumeBtn);
     }
-    if (dl.status === 'downloading' || dl.status === 'paused' || dl.status === 'merging') {
+    if (dl.status === 'downloading' || dl.status === 'paused' || dl.status === 'merging' || dl.status === 'queued') {
       const closeBtn = document.createElement('button');
       closeBtn.className = 'btn-adl btn-adl-close';
       closeBtn.title = t('cancel');
@@ -1150,7 +1286,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     try {
       const dlRes = await chrome.runtime.sendMessage({ type: 'GET_ALL_DOWNLOADS' });
       const dl = dlRes && dlRes.downloads ? dlRes.downloads.find(d => d.id === id) : null;
-      const isActive = dl && (dl.status === 'downloading' || dl.status === 'paused' || dl.status === 'merging');
+      const isActive = dl && (dl.status === 'downloading' || dl.status === 'paused' || dl.status === 'merging' || dl.status === 'queued');
       if (isActive) {
         await chrome.runtime.sendMessage({ type: 'CANCEL_DOWNLOAD', downloadId: id });
       } else {
@@ -1172,17 +1308,49 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   applyLanguage();
 
-  // One-time "what's new" card; new installs are marked as seen in background.js onInstalled.
-  const WHATS_NEW_VERSION = '3.5.7';
+  // One-time card with two versions. Free users get the quota news and the rating ask;
+  // Pro users get the HLS repair note instead, with no rating ask, because the free plan
+  // change does not concern them. Each version has its own seen key so a Pro user who
+  // already dismissed the free card still sees the repair note once.
+  const WHATS_NEW_VERSION = '3.7.0';
+  const WHATS_NEW_PRO_VERSION = '3.7.0';
   const whatsNewEl = document.getElementById('whats-new');
   if (whatsNewEl) {
-    const seen = await chrome.storage.local.get('whatsNewSeen');
-    if (seen.whatsNewSeen !== WHATS_NEW_VERSION) {
+    let showProNews = !!isProActive;
+    if (!showProNews && typeof isProUser === 'function') {
+      try { showProNews = !!(await isProUser()).isPro; } catch (e) { showProNews = false; }
+    }
+    const newsKey = showProNews ? 'whatsNewProSeen' : 'whatsNewSeen';
+    const newsVersion = showProNews ? WHATS_NEW_PRO_VERSION : WHATS_NEW_VERSION;
+    const markWhatsNewSeen = () => {
+      whatsNewEl.classList.add('hidden');
+      chrome.storage.local.set({ [newsKey]: newsVersion });
+    };
+    const seen = await chrome.storage.local.get(newsKey);
+    if (seen[newsKey] !== newsVersion) {
+      const rateBtn = document.getElementById('btn-whats-new-rate');
+      if (showProNews) {
+        const titleEl = whatsNewEl.querySelector('.whats-new-title');
+        const bodyEl = whatsNewEl.querySelector('.whats-new-body');
+        if (titleEl) {
+          titleEl.setAttribute('data-i18n', 'whatsNewProTitle');
+          titleEl.textContent = t('whatsNewProTitle');
+        }
+        if (bodyEl) {
+          bodyEl.setAttribute('data-i18n', 'whatsNewProBody');
+          bodyEl.textContent = t('whatsNewProBody');
+        }
+        if (rateBtn) rateBtn.classList.add('hidden');
+      }
       whatsNewEl.classList.remove('hidden');
-      document.getElementById('btn-whats-new-ok').addEventListener('click', () => {
-        whatsNewEl.classList.add('hidden');
-        chrome.storage.local.set({ whatsNewSeen: WHATS_NEW_VERSION });
-      });
+      document.getElementById('btn-whats-new-ok').addEventListener('click', markWhatsNewSeen);
+      // Opening the review form settles the ask: one appearance, never twice.
+      if (!showProNews && rateBtn) {
+        rateBtn.addEventListener('click', () => {
+          openStoreReviews();
+          markWhatsNewSeen();
+        });
+      }
     }
   }
   maybeShowReviewPrompt();
@@ -1490,6 +1658,25 @@ document.addEventListener('DOMContentLoaded', async () => {
     return items;
   }
 
+  // A popup must never sit on "Sniffing..." for ever. Page scanning runs through the tab
+  // (script injection and a message to the content script), it can stay pending while a
+  // frame is stuck in a navigation - ad iframes do exactly that - and an unanswered
+  // message has no timeout of its own. Every step therefore gets a budget and falls back
+  // to what the network sniffer has already found.
+  function withTimeout(promise, ms, fallback) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(fallback), ms);
+      Promise.resolve(promise).then(finish, () => finish(fallback));
+    });
+  }
+
   async function fetchMediaForTab({ refresh = false } = {}) {
     const tab = await resolveActiveTab();
     if (!tab || !tab.id) {
@@ -1519,21 +1706,34 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     try {
       const msgType = refresh ? 'REFRESH_MEDIA' : 'GET_MEDIA';
-      const bgResponse = await chrome.runtime.sendMessage({
-        type: msgType,
-        tabId: activeTabId
-      });
+      const bgResponse = await withTimeout(
+        chrome.runtime.sendMessage({ type: msgType, tabId: activeTabId }),
+        2500,
+        null
+      );
 
       let items = (bgResponse && bgResponse.media) ? bgResponse.media : [];
       let domResponse = null;
 
+      // Show whatever the network sniffer already has instead of leaving an empty list
+      // while the page itself is being scanned.
+      if (items.length) {
+        allMedia = items;
+        renderList();
+        loadingState.classList.add('hidden');
+      }
+
       try {
-        await ensureContentScript(activeTabId);
-        const mainWorld = await collectMainWorldMedia(activeTabId);
-        domResponse = await chrome.tabs.sendMessage(activeTabId, {
-          type: 'SCAN_PAGE',
-          mainWorld: mainWorld || null
-        });
+        await withTimeout(ensureContentScript(activeTabId), 2500, null);
+        const mainWorld = await withTimeout(collectMainWorldMedia(activeTabId), 2500, null);
+        domResponse = await withTimeout(
+          chrome.tabs.sendMessage(activeTabId, {
+            type: 'SCAN_PAGE',
+            mainWorld: mainWorld || null
+          }),
+          4000,
+          null
+        );
         if (domResponse && Array.isArray(domResponse.items)) {
           items = mergeDomItems(items, domResponse.items);
         }
@@ -1659,7 +1859,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         });
 
         // Render global Active Downloads banner (visible from ANY window)
-        const activeDls = res.downloads.filter(dl => dl.status === 'downloading' || dl.status === 'merging' || dl.status === 'paused');
+        const activeDls = res.downloads.filter(dl => dl.status === 'downloading' || dl.status === 'merging' || dl.status === 'paused' || dl.status === 'queued');
         const completedRecent = res.downloads.filter(dl => dl.status === 'completed' || dl.status === 'error');
 
         const showList = [...activeDls, ...completedRecent];
@@ -1733,6 +1933,11 @@ document.addEventListener('DOMContentLoaded', async () => {
             adlSegEl.textContent = `${dl.completed || 0}/${dl.total || '?'}`;
             adlDurEl.textContent = sz ? `📦 ${sz} • ${durationStr}` : durationStr;
             adlPercentEl.textContent = `${t('paused')} ${dl.percent || 0}%`;
+          } else if (dl.status === 'queued') {
+            adlPercentEl.textContent = t('queued');
+            adlSegEl.textContent = '';
+            adlDurEl.textContent = t('waitingInQueue');
+            adlBar.style.width = '0%';
           } else if (dl.status === 'merging') {
             adlPercentEl.textContent = t('saving');
             adlSegEl.textContent = '100%';
@@ -1885,10 +2090,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
 
     emptyState.classList.add('hidden');
+    lastFilteredItems = filtered;
 
     filtered.forEach((item) => {
       const card = document.createElement('div');
-      card.className = 'media-card';
+      const isSelected = selectedMediaMap.has(item.url);
+      card.className = 'media-card' + (selectMode ? ' selectable' : '') + (isSelected ? ' selected' : '');
       card.dataset.url = item.url;
 
       const safeDownloadName = getSafeVideoFilename(item.filename, item.url, item.format, item.contentType);
@@ -1920,15 +2127,44 @@ document.addEventListener('DOMContentLoaded', async () => {
         el('span', { text: '0%' })
       ]);
 
-      card.appendChild(
-        el('div', { className: 'card-top' }, [
-          el('div', { className: 'title-container' }, [
-            el('span', { className: 'media-title', title: safeDownloadName, text: safeDownloadName }),
-            metaRow
-          ]),
-          el('span', { className: `badge ${badgeClass}`, text: displayFormat })
-        ])
+      const topChildren = [];
+      if (selectMode) {
+        const chk = el('input', {
+          type: 'checkbox',
+          className: 'card-select-check',
+          checked: isSelected
+        });
+        chk.addEventListener('click', (e) => e.stopPropagation());
+        chk.addEventListener('change', () => {
+          if (chk.checked) {
+            if (selectedMediaMap.size >= getMaxBatchSelect() && !selectedMediaMap.has(item.url)) {
+              chk.checked = false;
+              return;
+            }
+            selectedMediaMap.set(item.url, item);
+            card.classList.add('selected');
+          } else {
+            selectedMediaMap.delete(item.url);
+            card.classList.remove('selected');
+          }
+          updateBatchUI();
+        });
+        topChildren.push(chk);
+        card.addEventListener('click', (e) => {
+          if (!selectMode) return;
+          if (e.target && e.target.closest('button, input, video, a')) return;
+          chk.checked = !chk.checked;
+          chk.dispatchEvent(new Event('change'));
+        });
+      }
+      topChildren.push(
+        el('div', { className: 'title-container' }, [
+          el('span', { className: 'media-title', title: safeDownloadName, text: safeDownloadName }),
+          metaRow
+        ]),
+        el('span', { className: `badge ${badgeClass}`, text: displayFormat })
       );
+      card.appendChild(el('div', { className: 'card-top' }, topChildren));
       card.appendChild(el('div', { className: 'preview-container hidden' }));
       card.appendChild(
         el('div', { className: 'progress-box hidden' }, [
@@ -2111,6 +2347,23 @@ document.addEventListener('DOMContentLoaded', async () => {
         } else {
           // Use chunked downloader for all direct video files (MP4, WEBM, etc.)
           startMessage = { type: 'START_CHUNKED_DOWNLOAD', ...common };
+        }
+
+        // Ask where to save BEFORE fetching stream segments using the browser's native
+        // Save As dialog (no extra window). Runs synchronously from the click handler so
+        // Chrome's user-activation check succeeds immediately in the Side Panel.
+        if (!fixedSaveFolderActive && (isDashOnly || isHls)) {
+          const picked = await pickSaveFileForDownload(safeDownloadName);
+          if (picked.status === 'cancelled') {
+            resetDownloadBtn();
+            return;
+          }
+          if (picked.status === 'picked' && picked.handle) {
+            await fvdSavePendingSaveTarget(downloadId, picked.handle, 'file').catch(() => false);
+            if (picked.handle.name) {
+              startMessage.filename = picked.handle.name;
+            }
+          }
         }
 
         try {
@@ -2364,40 +2617,31 @@ document.addEventListener('DOMContentLoaded', async () => {
     } else {
       await chrome.storage.local.set({ askSaveEachTime: false });
     }
+    // Turning the question on clears the fixed folder (the writes above unset it), so the
+    // destination step is the only save path left.
+    if (askEachTime) fixedSaveFolderActive = false;
     updateFolderOptionsVisibility();
   });
 
   if (btnPickFolder) {
-    btnPickFolder.addEventListener('click', async () => {
-      if (typeof window.showDirectoryPicker !== 'function') {
-        alert(t('folderPickerUnsupported'));
-        return;
-      }
-      try {
-        const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
-        await fvdSaveDirectoryHandle(handle);
-        await chrome.storage.local.set({
-          askSaveEachTime: false,
-          useDefaultDownloadFolder: true,
-          useCustomDirectory: true,
-          customDirectoryName: handle.name
-        });
-        chkAskEachTime.checked = false;
-        updateFolderOptionsVisibility();
-        updateSelectedFolderLabel(handle.name);
-      } catch (err) {
-        if (err && err.name === 'AbortError') {
-          const data = await chrome.storage.local.get(['useCustomDirectory']);
-          if (data.useCustomDirectory !== true) {
-            chkAskEachTime.checked = true;
-            updateFolderOptionsVisibility();
-          }
-        } else {
-          console.warn('[FVD] Folder picker:', err);
-        }
-      }
-    });
+    btnPickFolder.addEventListener('click', () => pickFixedDownloadFolder());
   }
+
+  // The popup usually closes while that window is open, so the choice is reflected here
+  // through storage changes as well.
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    if (!changes.useCustomDirectory && !changes.customDirectoryName && !changes.useDefaultDownloadFolder) return;
+    chrome.storage.local.get(['useDefaultDownloadFolder', 'useCustomDirectory', 'customDirectoryName', 'askSaveEachTime'])
+      .then((data) => {
+        const fixed = data.useDefaultDownloadFolder === true && data.useCustomDirectory === true;
+        fixedSaveFolderActive = fixed;
+        if (chkAskEachTime) chkAskEachTime.checked = data.askSaveEachTime === true && !fixed;
+        updateFolderOptionsVisibility();
+        updateSelectedFolderLabel(fixed ? (data.customDirectoryName || '') : '');
+      })
+      .catch(() => {});
+  });
 
   // Clear history
   btnClearHistory.addEventListener('click', async () => {
@@ -2411,5 +2655,266 @@ document.addEventListener('DOMContentLoaded', async () => {
     loadMedia();
   } else {
     loadingState.classList.add('hidden');
+  }
+
+  // === Batch Multi-Select & On-Page Video Picker ===
+  function updateBatchUI() {
+    const count = selectedMediaMap.size;
+    if (btnToggleSelect) {
+      btnToggleSelect.textContent = selectMode ? t('batchSelectDone') : t('batchSelectBtn');
+      btnToggleSelect.classList.toggle('active', selectMode);
+    }
+    if (btnPickOnPage) {
+      btnPickOnPage.textContent = pagePickerActive ? t('batchPickOnPageStop') : t('batchPickOnPageBtn');
+      btnPickOnPage.classList.toggle('active', pagePickerActive);
+    }
+    if (batchActionBar) {
+      batchActionBar.classList.toggle('hidden', !selectMode && count === 0 && !pagePickerActive);
+    }
+    const maxBatch = getMaxBatchSelect();
+    if (txtBatchCount) {
+      txtBatchCount.textContent = t('batchSelectedCount').replace('{n}', `${count}/${maxBatch}`);
+    }
+    if (btnBatchSelectAll) {
+      const targetItems = lastFilteredItems.slice(0, maxBatch);
+      const allSelected = targetItems.length > 0 && targetItems.every((it) => selectedMediaMap.has(it.url));
+      btnBatchSelectAll.textContent = allSelected ? t('batchDeselectAll') : t('batchSelectAll');
+    }
+    if (btnBatchClear) {
+      btnBatchClear.textContent = t('cancel');
+    }
+    if (btnBatchDownload) {
+      btnBatchDownload.textContent = t('batchDownloadBtn').replace('{n}', String(count));
+      btnBatchDownload.disabled = count === 0;
+    }
+  }
+
+  async function stopPagePickerIfActive() {
+    if (!pagePickerActive) return;
+    pagePickerActive = false;
+    if (activeTabId) {
+      try {
+        await chrome.tabs.sendMessage(activeTabId, { type: 'STOP_PAGE_PICKER' });
+      } catch (e) {}
+    }
+    updateBatchUI();
+  }
+
+  async function togglePagePicker() {
+    if (pagePickerActive) {
+      await stopPagePickerIfActive();
+      return;
+    }
+    if (!activeTabId) return;
+    await ensureContentScript(activeTabId);
+    try {
+      const res = await chrome.tabs.sendMessage(activeTabId, {
+        type: 'START_PAGE_PICKER',
+        maxPick: getMaxBatchSelect(),
+        labels: {
+          hint: t('pickerBannerHint'),
+          selected: t('batchSelectedCount'),
+          done: t('pickerBannerDone')
+        }
+      });
+      if (res && res.ok) {
+        pagePickerActive = true;
+        updateBatchUI();
+      }
+    } catch (e) {
+      console.warn('[FVD] Could not start page picker:', e && e.message ? e.message : e);
+    }
+  }
+
+  async function startBatchDownload() {
+    const items = Array.from(selectedMediaMap.values());
+    if (items.length === 0) return;
+
+    // Ask for ONE destination folder before starting all downloads in the background.
+    // Must run synchronously inside the click handler so user activation is preserved.
+    let batchDirHandle = null;
+    if (!fixedSaveFolderActive && typeof window.showDirectoryPicker === 'function') {
+      try {
+        batchDirHandle = await window.showDirectoryPicker({ id: 'fvd-video-folder', mode: 'readwrite' });
+        if (batchDirHandle) {
+          const granted = await fvdEnsureDirectoryPermission(batchDirHandle);
+          if (!granted) return;
+        }
+      } catch (e) {
+        if (e && e.name === 'AbortError') return; // User cancelled folder selection
+        console.warn('[FVD] Batch folder picker failed:', e && e.message ? e.message : e);
+      }
+    } else if (fixedSaveFolderActive && typeof fvdGetDirectoryHandle === 'function') {
+      try {
+        const fixedHandle = await fvdGetDirectoryHandle();
+        if (fixedHandle && await fvdEnsureDirectoryPermission(fixedHandle)) {
+          batchDirHandle = fixedHandle;
+        }
+      } catch (e) {}
+    }
+
+    const numThreads = isProActive ? 8 : 1;
+    const startMessages = [];
+    const ts = Date.now().toString(36);
+
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx];
+      if (!item || !item.url) continue;
+      const safeName = getSafeVideoFilename(item.filename, item.url, item.format, item.contentType);
+      const urlLower = item.url.toLowerCase();
+      const isDashOnly = item.format === 'MPD' || urlLower.includes('.mpd');
+      const isHls = !isDashOnly && (item.format === 'M3U8' || item.format === 'M3U' || urlLower.includes('.m3u8') || urlLower.includes('.m3u'));
+      const downloadId = (btoa(item.url).replace(/[^a-zA-Z0-9]/g, '').slice(0, 18) || 'vid') + '_' + ts + '_' + idx;
+
+      if (batchDirHandle) {
+        liveBatchDirHandles.set(downloadId, batchDirHandle);
+        await fvdSavePendingSaveTarget(downloadId, batchDirHandle, 'dir').catch(() => false);
+      }
+
+      const common = {
+        downloadId,
+        url: item.url,
+        filename: safeName,
+        pageUrl: activeTabUrl || null,
+        pageReferer: item.initiator || activeTabUrl || null,
+        tabId: activeTabId,
+        threads: numThreads
+      };
+
+      if (isDashOnly) {
+        startMessages.push({ type: 'START_DASH_DOWNLOAD', ...common });
+      } else if (isHls) {
+        startMessages.push({ type: 'START_HLS_DOWNLOAD', ...common });
+      } else if (item.url.startsWith('blob:')) {
+        startMessages.push({
+          type: 'START_BLOB_DOWNLOAD',
+          downloadId,
+          tabId: activeTabId,
+          url: item.url,
+          filename: safeName
+        });
+      } else {
+        startMessages.push({
+          type: 'START_CHUNKED_DOWNLOAD',
+          ...common,
+          needsBgResolve: !!item.needsBgResolve,
+          preferOffscreenForFolder: !!(batchDirHandle || fixedSaveFolderActive)
+        });
+      }
+    }
+
+    if (startMessages.length === 0) return;
+
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: 'START_BATCH_DOWNLOAD',
+        items: startMessages
+      });
+      if (res && res.status === 'terms_required') {
+        await requireTermsAcceptance();
+        return;
+      }
+    } catch (e) {
+      console.warn('[FVD] Batch download start failed:', e && e.message ? e.message : e);
+      return;
+    }
+
+    await stopPagePickerIfActive();
+    selectMode = false;
+    selectedMediaMap.clear();
+    renderList();
+    updateBatchUI();
+
+    if (!pollInterval) {
+      pollInterval = setInterval(checkOngoingDownloads, 120);
+    }
+    checkOngoingDownloads();
+  }
+
+  if (btnToggleSelect) {
+    btnToggleSelect.addEventListener('click', () => {
+      selectMode = !selectMode;
+      if (!selectMode && !pagePickerActive) {
+        selectedMediaMap.clear();
+      }
+      renderList();
+      updateBatchUI();
+    });
+  }
+
+  if (btnPickOnPage) {
+    btnPickOnPage.addEventListener('click', () => {
+      togglePagePicker();
+    });
+  }
+
+  if (btnBatchSelectAll) {
+    btnBatchSelectAll.addEventListener('click', () => {
+      const targetItems = lastFilteredItems.slice(0, getMaxBatchSelect());
+      const allSelected = targetItems.length > 0 && targetItems.every((it) => selectedMediaMap.has(it.url));
+      if (allSelected) {
+        lastFilteredItems.forEach((it) => selectedMediaMap.delete(it.url));
+      } else {
+        selectMode = true;
+        selectedMediaMap.clear();
+        targetItems.forEach((it) => selectedMediaMap.set(it.url, it));
+      }
+      renderList();
+      updateBatchUI();
+    });
+  }
+
+  if (btnBatchClear) {
+    btnBatchClear.addEventListener('click', async () => {
+      await stopPagePickerIfActive();
+      selectMode = false;
+      selectedMediaMap.clear();
+      renderList();
+      updateBatchUI();
+    });
+  }
+
+  if (btnBatchDownload) {
+    btnBatchDownload.addEventListener('click', () => {
+      startBatchDownload();
+    });
+  }
+
+  // Side Panel stays open across tab switches and page navigations — refresh automatically.
+  async function syncActiveTabAndReload() {
+    try {
+      const [currentTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!currentTab || !currentTab.id) return;
+      if (currentTab.id === activeTabId && currentTab.url === activeTabUrl) return;
+      await stopPagePickerIfActive();
+      selectMode = false;
+      selectedMediaMap.clear();
+      updateBatchUI();
+      activeTabId = currentTab.id;
+      activeTabUrl = currentTab.url || null;
+      if (isRestrictedTabUrl(currentTab.url)) {
+        showEmptyState(t('internalPageBlocked'));
+        return;
+      }
+      try {
+        const blockCheck = await chrome.runtime.sendMessage({ type: 'IS_URL_BLOCKED', url: currentTab.url });
+        if (blockCheck && blockCheck.blocked) {
+          showEmptyState(t('blockedSite'));
+          return;
+        }
+      } catch (e) {}
+      loadMedia();
+    } catch (e) {}
+  }
+
+  if (chrome.tabs && chrome.tabs.onActivated) {
+    chrome.tabs.onActivated.addListener(() => { syncActiveTabAndReload(); });
+  }
+  if (chrome.tabs && chrome.tabs.onUpdated) {
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+      if (tabId === activeTabId && (changeInfo.url || changeInfo.status === 'complete')) {
+        syncActiveTabAndReload();
+      }
+    });
   }
 });

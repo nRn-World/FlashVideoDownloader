@@ -38,7 +38,7 @@
         <img src="icons/icon32.png" alt="FVD" class="logo-img" />
         <div class="brand-text">
           <h1 id="txt-app-title">Flash Video Downloader</h1>
-          <span class="version" id="txt-app-version">v3.5.7</span>
+          <span class="version" id="txt-app-version">v3.5.8</span>
         </div>
       </div>
       <div class="header-actions">
@@ -53,7 +53,10 @@
       <div id="whats-new" class="whats-new hidden" role="status">
         <div class="whats-new-title" data-i18n="whatsNewTitle">NEW</div>
         <p class="whats-new-body" data-i18n="whatsNewBody"></p>
-        <button type="button" id="btn-whats-new-ok" class="whats-new-btn" data-i18n="whatsNewBtn">Got it</button>
+        <div class="whats-new-actions">
+          <button type="button" id="btn-whats-new-rate" class="whats-new-btn" data-i18n="whatsNewRate">Rate 5 stars</button>
+          <button type="button" id="btn-whats-new-ok" class="whats-new-btn whats-new-btn-secondary" data-i18n="whatsNewBtn">Got it</button>
+        </div>
       </div>
       <!-- Active Downloads Banner (always visible, all windows) -->
       <div id="active-downloads-section" class="active-downloads-section hidden">
@@ -79,6 +82,22 @@
           <button class="tab-btn active" data-filter="all"><span id="tab-all-text">All</span> (<span id="count-all">0</span>)</button>
           <button class="tab-btn" data-filter="video"><span id="tab-video-text">Video</span></button>
           <button class="tab-btn" data-filter="stream"><span id="tab-stream-text">Streams</span></button>
+        </div>
+
+        <div class="batch-toolbar">
+          <button type="button" id="btn-toggle-select" class="batch-tool-btn">☑ Select multiple</button>
+          <button type="button" id="btn-pick-on-page" class="batch-tool-btn">🎯 Pick on page</button>
+        </div>
+
+        <div id="batch-action-bar" class="batch-action-bar hidden">
+          <div class="batch-bar-left">
+            <button type="button" id="btn-batch-select-all" class="batch-link-btn">Select all</button>
+            <span id="txt-batch-count" class="batch-count">0 selected</span>
+          </div>
+          <div class="batch-bar-right">
+            <button type="button" id="btn-batch-clear" class="batch-clear-btn">Cancel</button>
+            <button type="button" id="btn-batch-download" class="btn-batch-download" disabled>⬇ Download (0)</button>
+          </div>
         </div>
       </div>
 
@@ -180,7 +199,7 @@
           </div>
 
           <div id="pro-sales-block">
-            <p class="pro-hook" id="txt-pro-hook">Free is limited to 1 video download every 2 hours.</p>
+            <p class="pro-hook" id="txt-pro-hook">Free includes 5 downloads per day.</p>
             <div id="pro-comparison-table" class="pro-comparison">
               <table class="comparison-table">
                 <thead>
@@ -192,8 +211,8 @@
                 </thead>
                 <tbody>
                   <tr class="pro-row-hook">
-                    <td data-i18n="featureHourlyDownloads">Downloads every 2 hours</td>
-                    <td class="cell-free-limit"><span data-i18n="limitOnePerHour">1</span></td>
+                    <td data-i18n="featureDailyDownloads">Free downloads per day</td>
+                    <td class="cell-free-limit"><span data-i18n="limitPerDay">5</span></td>
                     <td class="cell-pro-unlock"><span data-i18n="limitUnlimited">Unlimited</span></td>
                   </tr>
                   <tr>
@@ -330,7 +349,7 @@
               </svg>
             </button>
           </div>
-          <p class="credits-version" id="txt-settings-version">v3.5.7</p>
+          <p class="credits-version" id="txt-settings-version">v3.5.8</p>
         </div>
 
       </div>
@@ -348,7 +367,7 @@
       <a href="terms.html" target="_blank" rel="noopener noreferrer" class="footer-terms" id="link-footer-terms">
         <span data-i18n="termsLink">Terms of Service</span> · <span data-i18n="footerNoRefund">No refunds</span>
       </a>
-      <span id="txt-footer-version" class="footer-version">v3.5.7</span>
+      <span id="txt-footer-version" class="footer-version">v3.5.8</span>
     </footer>
   </div>
 
@@ -369,7 +388,7 @@
     <div class="modal-box">
       <div class="modal-icon-warning">⏱️</div>
       <h3 id="txt-rate-limit-title" data-i18n="rateLimitTitle">Download Limit Reached</h3>
-      <p id="txt-rate-limit-message">Free users can download 1 video every 2 hours. You can download again in 1 h 59 min.</p>
+      <p id="txt-rate-limit-message">You've used today's free downloads (5 per day). Next free download in 4 h 20 min.</p>
       <div class="rate-limit-upgrade-box">
         <p class="rate-limit-pro-pitch" data-i18n="rateLimitProPitch">⚡ Upgrade to Pro for unlimited downloads — no waiting!</p>
         <p class="rate-limit-offer" id="txt-rate-limit-offer"></p>

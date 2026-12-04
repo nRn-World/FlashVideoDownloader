@@ -170,8 +170,8 @@
   "featureConcurrentDownloads": {
     "message": "Concurrent downloads"
   },
-  "featureHourlyDownloads": {
-    "message": "Downloads every 2 hours"
+  "featureDailyDownloads": {
+    "message": "Free downloads per day"
   },
   "featureHistory": {
     "message": "Download history"
@@ -200,8 +200,8 @@
   "limitUnlimited": {
     "message": "Unlimited"
   },
-  "limitOnePerHour": {
-    "message": "1"
+  "limitPerDay": {
+    "message": "5"
   },
   "proPrice": {
     "message": "€10.99"
@@ -297,7 +297,7 @@
     "message": "Download Limit Reached"
   },
   "rateLimitMessagePlural": {
-    "message": "Free users can download 1 video every 2 hours. Try again later."
+    "message": "You've used today's free downloads (5 per day). Next free download in {time}."
   },
   "rateLimitProPitch": {
     "message": "⚡ Upgrade to Pro for unlimited downloads — no waiting!"
@@ -327,7 +327,7 @@
     "message": "Already have a license key?"
   },
   "proHook": {
-    "message": "Free is limited to 1 video download every {hours} hours."
+    "message": "Free includes 5 downloads per day."
   },
   "durationHourShort": {
     "message": "h"
@@ -399,7 +399,7 @@
     "message": "Go Pro — unlimited downloads"
   },
   "adProText": {
-    "message": "Free is limited to 1 download every {hours} hours. Pro removes the limit and this ad."
+    "message": "Free includes 5 downloads per day. Pro removes the limit and this ad."
   },
   "adTipTitle": {
     "message": "Support the developer"

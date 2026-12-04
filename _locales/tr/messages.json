@@ -293,11 +293,11 @@
   "dashNotSupported": {
     "message": "DASH/MPD indirme henüz desteklenmiyor. M3U8 veya doğrudan MP4 bağlantısı deneyin."
   },
-  "featureHourlyDownloads": {
-    "message": "{hours} saatte indirme"
+  "featureDailyDownloads": {
+    "message": "Günlük ücretsiz indirme"
   },
-  "limitOnePerHour": {
-    "message": "1"
+  "limitPerDay": {
+    "message": "5"
   },
   "alreadyHaveLicense": {
     "message": "Lisans anahtarınız var mı?"
@@ -306,13 +306,13 @@
     "message": "Ko-fi ödemesinden sonra teşekkür sayfasındaki anahtarı yapıştırın."
   },
   "proHook": {
-    "message": "Ücretsiz hesaplar {hours} saatte yalnızca 1 video indirebilir."
+    "message": "Ücretsiz plan günde 5 indirme içerir."
   },
   "rateLimitTitle": {
     "message": "İndirme sınırına ulaşıldı"
   },
   "rateLimitMessagePlural": {
-    "message": "Ücretsiz kullanıcılar {hours} saatte 1 video indirebilir. {time} sonra tekrar indirebilirsiniz."
+    "message": "Bugünkü ücretsiz indirmelerinizi kullandınız (günde 5). Sonraki ücretsiz indirme {time} sonra."
   },
   "rateLimitProPitch": {
     "message": "⚡ Sınırsız indirme için Pro'ya yükseltin — bekleme yok!"
@@ -399,7 +399,7 @@
     "message": "Pro'ya geç — sınırsız indirme"
   },
   "adProText": {
-    "message": "Ücretsiz sürüm {hours} saatte 1 indirmeyle sınırlıdır. Pro bu sınırı ve bu reklamı kaldırır."
+    "message": "Ücretsiz plan günde 5 indirme içerir. Pro bu sınırı ve bu reklamı kaldırır."
   },
   "adTipTitle": {
     "message": "Geliştiriciyi destekle"

@@ -17,11 +17,11 @@ STORE_DOC = ROOT / "STORE_LISTING.md"
 # that the Chrome build does not have yet, and Chrome keeps the version in manifest.json.
 # Raise this for every AMO upload; AMO rejects a version that is not higher than the
 # published one.
-FIREFOX_VERSION = "3.5.7"
+FIREFOX_VERSION = "3.7.2"
 
 # The review prompt inside the popup is rewritten to the AMO listing at build time.
 # Kept here so the packaged link and STORE_LISTING.md cannot drift apart again.
-CHROME_LISTING_URL = "https://chromewebstore.google.com/detail/blbajmihakahbldejkginpccillhakdg/reviews"
+CHROME_LISTING_URL = "https://chromewebstore.google.com/detail/flash-video-downloader/blbajmihakahbldejkginpccillhakdg/reviews"
 AMO_LISTING_URL = "https://addons.mozilla.org/firefox/addon/nrn-flash-video-downloader/"
 
 INCLUDE_FILES = [
@@ -71,10 +71,24 @@ def build_firefox_manifest() -> dict:
     m = chrome_manifest()
 
     # Firefox MV3 uses an event page (scripts/page), not a service worker.
-    # No chrome.offscreen permission — download engine runs in background-page iframe.
-    perms = [p for p in m.get("permissions", []) if p != "offscreen"]
+    # No chrome.offscreen or chrome.sidePanel permission — Firefox uses native sidebar_action.
+    perms = [p for p in m.get("permissions", []) if p not in ("offscreen", "sidePanel")]
 
     m["permissions"] = perms
+    m.pop("side_panel", None)
+    if isinstance(m.get("action"), dict):
+        m["action"].pop("default_popup", None)
+    m["sidebar_action"] = {
+        "default_panel": "popup.html",
+        "default_title": "__MSG_appName__",
+        "default_icon": {
+            "16": "icons/icon16.png",
+            "32": "icons/icon32.png",
+            "48": "icons/icon48.png",
+            "128": "icons/icon128.png",
+        },
+        "open_at_install": False,
+    }
     m["background"] = {
         "page": "background-page.html"
     }
@@ -148,6 +162,43 @@ def stage() -> None:
     if chrome_offscreen_block not in bg:
         raise RuntimeError("Could not locate Chrome offscreen block to strip for Firefox build")
     bg = bg.replace(chrome_offscreen_block, firefox_offscreen_fallback)
+
+    # Strip Chrome-only sidePanel API usage so AMO validator reports 0 warnings
+    chrome_sidepanel_cfg = """function fvdConfigureSidePanel() {
+  if (chrome.sidePanel && typeof chrome.sidePanel.setPanelBehavior === 'function') {
+    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+  }
+}"""
+    firefox_sidepanel_cfg = """function fvdConfigureSidePanel() {
+  // Firefox desktop opens the native sidebar; Firefox for Android falls back to a tab.
+  if (globalThis.__FVD_ACTION_BOUND__) return;
+  if (chrome.action && chrome.action.onClicked) {
+    globalThis.__FVD_ACTION_BOUND__ = true;
+    chrome.action.onClicked.addListener(() => {
+      if (typeof browser !== 'undefined' && browser.sidebarAction && typeof browser.sidebarAction.toggle === 'function') {
+        browser.sidebarAction.toggle();
+      } else {
+        chrome.tabs.create({ url: chrome.runtime.getURL('popup.html') });
+      }
+    });
+  }
+}"""
+    chrome_sidepanel_open = """    if (chrome.sidePanel && typeof chrome.sidePanel.open === 'function') {
+      try { await chrome.sidePanel.open({ tabId }); } catch (e) {}
+    } else {
+      try { await chrome.action.openPopup(); } catch (e) {}
+    }"""
+    firefox_sidepanel_open = """    if (typeof browser !== 'undefined' && browser.sidebarAction && typeof browser.sidebarAction.open === 'function') {
+      try { await browser.sidebarAction.open(); } catch (e) {}
+    } else {
+      try { await chrome.tabs.create({ url: chrome.runtime.getURL('popup.html') }); } catch (e) {}
+    }"""
+    if chrome_sidepanel_cfg not in bg or chrome_sidepanel_open not in bg:
+        raise RuntimeError("Could not locate Chrome sidePanel blocks to strip for Firefox build")
+    bg = bg.replace(chrome_sidepanel_cfg, firefox_sidepanel_cfg)
+    bg = bg.replace(chrome_sidepanel_open, firefox_sidepanel_open)
+    if "sidePanel" in bg:
+        raise RuntimeError("Remaining sidePanel reference found in Firefox background.js")
     (STAGING / "background.js").write_text(bg, encoding="utf-8")
 
     stamp_version()
@@ -171,7 +222,7 @@ def stamp_version() -> int:
     if chrome_version == FIREFOX_VERSION:
         return 0
 
-    old, new = "v" + chrome_version, "v" + FIREFOX_VERSION
+    old, new = chrome_version, FIREFOX_VERSION
     stamped = 0
     for path in sorted(STAGING.rglob("*")):
         if not path.is_file() or path.name == "manifest.json":

@@ -873,3 +873,260 @@ test('license server - activation requires a server yes', async () => {
   assert.equal((await accepted.ctx.activateLicense('FVD-PRO-AAAA-BBBB-CCCC-DDDD')).success, true);
   assert.equal((await accepted.ctx.isProUser()).isPro, true);
 });
+
+test('background.js - a stream download gets the page Referer through a DNR rule', async () => {
+  const rules = [];
+  const ctx = loadScript('background.js', {
+    chrome: {
+      declarativeNetRequest: {
+        getSessionRules: async () => rules.slice(),
+        updateSessionRules: async (update) => {
+          for (const id of update.removeRuleIds || []) {
+            const i = rules.findIndex((r) => r.id === id);
+            if (i !== -1) rules.splice(i, 1);
+          }
+          for (const rule of update.addRules || []) rules.push(rule);
+        }
+      }
+    }
+  });
+
+  const pageReferer = 'https://txxx.com/videos/14430966/turkey-porn/?promo=46082';
+  const playlistUrl = 'https://txxx.ahcdn.com/key=abc,end=1/media=hlsA/14430966_hq.mp4.m3u8';
+
+  // One rule for the playlist host plus one for every request the extension itself makes
+  // during the download, which is what covers the host its redirect lands on.
+  assert.equal(await ctx.addStreamRefererRules('dl-1', [ctx.hostOfUrl(playlistUrl)], pageReferer), 2);
+
+  const rule = rules.find((r) => (r.condition.requestDomains || []).includes('txxx.ahcdn.com'));
+  assert.ok(rule, 'the playlist host needs a referer rule');
+  assert.equal(rule.action.type, 'modifyHeaders');
+  const referer = (rule.action.requestHeaders || []).find((h) => h.header.toLowerCase() === 'referer');
+  assert.equal(referer.operation, 'set');
+  assert.equal(referer.value, 'https://txxx.com/');
+  assert.ok(rule.condition.resourceTypes.includes('xmlhttprequest'), 'the engine fetches with fetch()');
+
+  const catchAll = rules.find((r) => (r.condition.initiatorDomains || []).length);
+  assert.ok(catchAll, 'the redirect hop needs a rule that is not tied to one host');
+  assert.equal(catchAll.action.requestHeaders[0].value, 'https://txxx.com/');
+
+  // A host that is already covered is not added twice, while a new one - segment hosts
+  // are often a different edge host than the playlist - gets its own rule.
+  assert.equal(await ctx.addStreamRefererRules('dl-1', ['txxx.ahcdn.com'], pageReferer), 0);
+  assert.equal(await ctx.addStreamRefererRules('dl-1', ['ip431469453.ahcdn.com'], pageReferer), 1);
+
+  // Nothing is left behind once the download ends.
+  await ctx.releaseStreamRefererRules('dl-1');
+  assert.equal(rules.length, 0);
+});
+
+test('offscreen.js - HLS merge keeps fMP4 playable and remuxes TS served without a .ts name', async () => {
+  const ctx = loadScript('offscreen.js', { Blob: globalThis.Blob });
+
+  const playlist = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-MAP:URI="init.mp4"',
+    '#EXTINF:2.0,',
+    'seg/1',
+    '#EXTINF:2.0,',
+    'seg/2',
+    '#EXT-X-ENDLIST'
+  ].join('\n');
+  const parsed = ctx.parseHlsPlaylist(playlist, 'https://cdn.example.com/course/index.m3u8');
+  assert.equal(parsed.segments.length, 2);
+  assert.equal(parsed.initSegmentUrl, 'https://cdn.example.com/course/init.mp4');
+
+  // Fragmented MP4: the EXT-X-MAP init segment has to come first, or the fragments have
+  // no track headers and no player can open the file.
+  const init = new Uint8Array(12);
+  init.set([0x66, 0x74, 0x79, 0x70], 4); // ftyp
+  const fragment = new Uint8Array(16);
+  fragment.set([0x73, 0x74, 0x79, 0x70], 4); // styp
+  const fmp4 = ctx.mergeHlsBuffers([fragment.buffer, fragment.buffer], parsed.segments, init.buffer);
+  assert.equal(fmp4.type, 'video/mp4');
+  assert.equal(fmp4.size, 44, 'init segment plus both fragments');
+
+  // MPEG-TS whose URLs carry no .ts suffix: the bytes decide the container, so this
+  // still has to go through the TS remux path instead of being saved as raw TS bytes.
+  const tsSegment = new Uint8Array(376);
+  tsSegment[0] = 0x47;
+  tsSegment[188] = 0x47;
+  const unnamed = [{ url: 'https://cdn.example.com/course/part/1' }, { url: 'https://cdn.example.com/course/part/2' }];
+  const ts = ctx.mergeHlsBuffers([tsSegment.buffer, tsSegment.buffer], unnamed, null);
+  assert.equal(ts.type, 'video/mp2t', 'TS bytes must take the remux branch even without a .ts URL');
+});
+test('offscreen.js - stream requests carry the page session cookie', async () => {
+  const calls = [];
+  const ctx = loadScript('offscreen.js', {
+    Blob: globalThis.Blob,
+    Headers: globalThis.Headers,
+    fetch: async (url, init) => {
+      calls.push({ url, init });
+      return { ok: true, status: 200, url, headers: new Headers({ 'content-type': 'video/mp2t' }), text: async () => '' };
+    }
+  });
+
+  // fetch() omits cookies on a cross-origin request unless credentials say otherwise.
+  // The engine runs in an extension document, so without this every signed stream URL
+  // (turkipcam's /stream.php) answered 403 before the first byte.
+  await ctx.fetchWithReferer('https://turkipcam.com/stream.php?v=abc&s=def', {
+    pageReferer: 'https://turkipcam.com/video/clip'
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].init.credentials, 'include');
+
+  // A caller that deliberately opts out keeps that choice.
+  await ctx.fetchWithReferer('https://cdn.example.com/a.ts', { credentials: 'omit' });
+  assert.equal(calls[1].init.credentials, 'omit');
+});
+
+test('offscreen.js - a refused playlist is read through the page context', async () => {
+  const messages = [];
+  const pageText = '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nhttps://cdn.example.com/seg_0000.ts\n#EXT-X-ENDLIST';
+  const ctx = loadScript('offscreen.js', {
+    Blob: globalThis.Blob,
+    Headers: globalThis.Headers,
+    fetch: async () => ({ ok: false, status: 403, url: '', headers: new Headers(), text: async () => 'Forbidden' }),
+    chrome: {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          messages.push(msg);
+          if (msg.type === 'PAGE_FETCH_RESOURCE') return { ok: true, status: 200, text: pageText };
+          return {};
+        }
+      }
+    }
+  });
+
+  const playlist = await ctx.fetchPlaylistText(
+    'dl-1',
+    'https://turkipcam.com/stream.php?v=1&s=2',
+    'https://turkipcam.com/video/clip',
+    7,
+    undefined
+  );
+
+  assert.ok(playlist, 'the page context has to rescue a refused playlist');
+  assert.equal(playlist.text, pageText);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].type, 'PAGE_FETCH_RESOURCE');
+  assert.equal(messages[0].tabId, 7);
+  assert.equal(messages[0].mode, 'text');
+});
+
+test('offscreen.js - a refused AES-128 key is read through the page context', async () => {
+  const messages = [];
+  const ctx = loadScript('offscreen.js', {
+    Blob: globalThis.Blob,
+    Headers: globalThis.Headers,
+    atob: globalThis.atob,
+    fetch: async () => ({ ok: false, status: 403, url: '', headers: new Headers() }),
+    chrome: {
+      runtime: {
+        onMessage: { addListener: () => {} },
+        sendMessage: async (msg) => {
+          messages.push(msg);
+          return { ok: true, status: 200, base64: 'AAECAwQFBgcICQoLDA0ODw==' };
+        }
+      }
+    }
+  });
+
+  const pageFetch = (url, mode) => ctx.fetchResourceFromPage('dl-1', url, mode, 9, 'https://turkipcam.com/video/clip');
+  const bytes = await ctx.fetchAesKeyBytes(
+    'https://turkipcam.com/stream.php?k=1&s=2',
+    'https://turkipcam.com/video/clip',
+    pageFetch
+  );
+
+  assert.equal(bytes.length, 16);
+  assert.equal(bytes[0], 0);
+  assert.equal(bytes[15], 15);
+  assert.equal(messages[0].mode, 'base64');
+  assert.equal(messages[0].tabId, 9);
+});
+
+test('background.js - PAGE_FETCH_RESOURCE asks the source tab, not the extension', async () => {
+  let listener = null;
+  const sentToTab = [];
+  const ctx = loadScript('background.js', {
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => { listener = fn; } },
+        onInstalled: { addListener: () => {} },
+        sendMessage: async () => {},
+        getURL: (page) => `chrome-extension://fvd-test/${page}`
+      },
+      tabs: {
+        onUpdated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+        query: async () => [],
+        sendMessage: async (tabId, msg, options) => {
+          sentToTab.push({ tabId, msg, options });
+          return { ok: true, text: '#EXTM3U' };
+        }
+      },
+      scripting: { executeScript: async () => {} }
+    }
+  });
+
+  assert.equal(typeof listener, 'function');
+  const reply = await new Promise((resolve) => {
+    const handled = listener(
+      { type: 'PAGE_FETCH_RESOURCE', downloadId: 'dl-1', url: 'https://turkipcam.com/stream.php?v=1', mode: 'text', tabId: 12 },
+      {},
+      resolve
+    );
+    assert.equal(handled, true, 'the reply is asynchronous');
+  });
+
+  assert.deepEqual(reply, { ok: true, text: '#EXTM3U' });
+  assert.equal(sentToTab.length, 1);
+  assert.equal(sentToTab[0].tabId, 12);
+  assert.equal(sentToTab[0].msg.type, 'FETCH_PAGE_RESOURCE');
+  assert.equal(sentToTab[0].msg.url, 'https://turkipcam.com/stream.php?v=1');
+  // Only the top frame has the page's origin and its cookies; without frameId an ad
+  // frame can answer first with a refusal.
+  assert.equal(sentToTab[0].options && sentToTab[0].options.frameId, 0);
+});
+
+test('background.js - PAGE_FETCH_RESOURCE without a source tab answers instead of throwing', async () => {
+  let listener = null;
+  const sentToTab = [];
+  const ctx = loadScript('background.js', {
+    chrome: {
+      runtime: {
+        onMessage: { addListener: (fn) => { listener = fn; } },
+        onInstalled: { addListener: () => {} },
+        sendMessage: async () => {},
+        getURL: (page) => `chrome-extension://fvd-test/${page}`
+      },
+      tabs: {
+        onUpdated: { addListener: () => {} },
+        onRemoved: { addListener: () => {} },
+        query: async () => [],
+        sendMessage: async (tabId, msg, options) => {
+          sentToTab.push({ tabId, msg, options });
+          return { ok: true, text: '#EXTM3U' };
+        }
+      },
+      scripting: { executeScript: async () => {} }
+    }
+  });
+
+  assert.equal(typeof listener, 'function');
+  const reply = await new Promise((resolve) => {
+    listener(
+      { type: 'PAGE_FETCH_RESOURCE', downloadId: 'dl-2', url: 'https://turkipcam.com/stream.php?v=1', mode: 'text' },
+      {},
+      resolve
+    );
+  });
+
+  // Nothing to ask: the engine keeps its own error instead of a thrown callback.
+  assert.equal(reply.ok, false);
+  assert.equal(reply.error, 'No page to fetch from');
+  assert.equal(sentToTab.length, 0);
+});

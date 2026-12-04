@@ -83,7 +83,7 @@
       titleKey: 'adReviewTitle',
       textKey: 'adReviewText',
       ctaKey: 'reviewPromptRate',
-      url: 'https://chromewebstore.google.com/detail/blbajmihakahbldejkginpccillhakdg/reviews'
+      url: 'https://chromewebstore.google.com/detail/flash-video-downloader/blbajmihakahbldejkginpccillhakdg/reviews'
     }
   ];
 
