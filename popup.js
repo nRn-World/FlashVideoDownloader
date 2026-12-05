@@ -148,7 +148,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   let lastFilteredItems = [];
   const getMaxBatchSelect = () => (isProActive ? 50 : (typeof FREE_DOWNLOAD_LIMIT === 'number' ? FREE_DOWNLOAD_LIMIT : 5));
   const selectedMediaMap = new Map(); // url -> media item
-  const liveBatchDirHandles = new Map(); // downloadId -> FileSystemDirectoryHandle (live in Side Panel)
+  const liveSaveTargets = new Map(); // downloadId -> { handle, kind: 'file' | 'dir' } (live in Side Panel)
 
   // Pro status
   let isProActive = false;
@@ -649,16 +649,16 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Instant push update — listen to OFFSCREEN_PROGRESS via background echo
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg && msg.type === 'SAVE_BLOB_TO_CHOSEN_FOLDER' && msg.downloadId && msg.blobUrl) {
-      const dirHandle = liveBatchDirHandles.get(msg.downloadId);
-      if (!dirHandle) return false;
+      const target = liveSaveTargets.get(msg.downloadId);
+      if (!target || !target.handle) return false;
       (async () => {
         try {
           const blob = await fetch(msg.blobUrl).then((r) => r.blob());
-          const ok = await fvdWriteBlobToFolder(dirHandle, blob, msg.filename || 'video.mp4');
-          if (ok) liveBatchDirHandles.delete(msg.downloadId);
+          const ok = await fvdWriteBlobToSaveTarget(target, blob, msg.filename || 'video.mp4');
+          if (ok) liveSaveTargets.delete(msg.downloadId);
           sendResponse({ ok: !!ok });
         } catch (e) {
-          console.warn('[FVD] Side Panel folder write failed:', e && e.message ? e.message : e);
+          console.warn('[FVD] Side Panel save target write failed:', e && e.message ? e.message : e);
           sendResponse({ ok: false });
         }
       })();
@@ -2359,6 +2359,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             return;
           }
           if (picked.status === 'picked' && picked.handle) {
+            liveSaveTargets.set(downloadId, { handle: picked.handle, kind: 'file' });
             await fvdSavePendingSaveTarget(downloadId, picked.handle, 'file').catch(() => false);
             if (picked.handle.name) {
               startMessage.filename = picked.handle.name;
@@ -2767,7 +2768,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const downloadId = (btoa(item.url).replace(/[^a-zA-Z0-9]/g, '').slice(0, 18) || 'vid') + '_' + ts + '_' + idx;
 
       if (batchDirHandle) {
-        liveBatchDirHandles.set(downloadId, batchDirHandle);
+        liveSaveTargets.set(downloadId, { handle: batchDirHandle, kind: 'dir' });
         await fvdSavePendingSaveTarget(downloadId, batchDirHandle, 'dir').catch(() => false);
       }
 
