@@ -88,6 +88,11 @@ function formatBytes(bytes) {
 }
 
 function buildRefererCandidates(resourceUrl, pageReferer) {
+  // Referer and Origin are forbidden request headers: browsers strip both from fetch(), so
+  // the old four-candidate list (page referer, page origin, resource origin, none) sent the
+  // same request up to four times - a 403 on one segment then cost 20 requests, and a
+  // 1000-segment stream 20 000. The page referer reaches the CDN through the session DNR
+  // rule instead (primeStreamRefererHosts), so only that and one bare retry stay.
   const list = [];
   const add = (r) => {
     if (!r || typeof r !== 'string') return;
@@ -95,18 +100,10 @@ function buildRefererCandidates(resourceUrl, pageReferer) {
     if (!trimmed || list.includes(trimmed)) return;
     list.push(trimmed);
   };
-  try {
-    if (pageReferer) {
-      add(pageReferer);
-      add(new URL(pageReferer).origin + '/');
-    }
-  } catch (e) {}
-  try {
-    const u = new URL(resourceUrl);
-    add(u.origin + '/');
-  } catch (e) {}
-  // Last resort: no Referer (some CDNs reject forged ones)
-  add('');
+  if (pageReferer) add(pageReferer);
+  // Always attempt at least once, and once more without a Referer: some CDNs reject a
+  // forged one, and a list with no candidate at all would make the request never happen.
+  if (!list.length || list[list.length - 1] !== '') list.push('');
   return list;
 }
 
@@ -371,21 +368,43 @@ async function takePendingSaveTarget(downloadId) {
   }
 }
 
-async function deliverDownload(blobUrl, filename, downloadId) {
+// Resolve the finished bytes once. A Blob already lives in the browser's blob store, so the
+// save paths below can write it directly instead of fetching the object URL again - which
+// used to copy the whole file a second and a third time for a two hour stream.
+async function blobForDelivery(blobUrl, prebuilt) {
+  if (prebuilt && typeof Blob !== 'undefined' && prebuilt instanceof Blob) return prebuilt;
+  try {
+    return await fetch(blobUrl).then(r => r.blob());
+  } catch (e) {
+    return null;
+  }
+}
+
+async function deliverDownload(blobUrl, filename, downloadId, prebuiltBlob) {
   const safeName = (filename || 'video.mp4').replace(/[/\\?%*:|"<>]/g, '_').replace(/^\/+/, '');
+  const knownBlob = prebuiltBlob || null;
 
   // Always check the user's chosen save target FIRST — in Chrome MV3 offscreen documents
   // chrome.downloads is undefined (so FVD_DL_API is false), yet IndexedDB handles and
   // chrome.runtime messaging to the Side Panel work without chrome.downloads.
   const chosenTarget = await takePendingSaveTarget(downloadId);
   if (chosenTarget && typeof fvdWriteBlobToSaveTarget === 'function') {
+    let wroteTarget = false;
     try {
-      const blob = await fetch(blobUrl).then(r => r.blob());
-      if (await fvdWriteBlobToSaveTarget(chosenTarget, blob, safeName)) return;
-      console.warn('[FVD Offscreen] could not write to the chosen folder; trying Side Panel writer');
+      const blob = await blobForDelivery(blobUrl, knownBlob);
+      wroteTarget = !!(blob && await fvdWriteBlobToSaveTarget(chosenTarget, blob, safeName));
     } catch (e) {
       console.warn('[FVD Offscreen] chosen folder write failed:', e && e.message ? e.message : e);
     }
+    if (wroteTarget) return;
+    // A failed write must not swallow the destination the user picked: put it back so the
+    // next attempt still saves there instead of prompting again (disk full, revoked grant).
+    try {
+      if (typeof fvdSavePendingSaveTarget === 'function') {
+        await fvdSavePendingSaveTarget(downloadId, chosenTarget.handle, chosenTarget.kind);
+      }
+    } catch (e) {}
+    console.warn('[FVD Offscreen] could not write to the chosen folder; trying Side Panel writer');
   }
 
   // Fallback for Chrome offscreen permission scoping: ask the live Side Panel (which owns
@@ -405,38 +424,35 @@ async function deliverDownload(blobUrl, filename, downloadId) {
     }
   }
 
-  if (!FVD_DL_API) {
-    return deliverDownloadAsSaveLink(blobUrl, safeName);
-  }
-
-  let useCustomDir = false;
-  let askSave = false;
-  try {
-    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-      const data = await chrome.storage.local.get([
-        'useDefaultDownloadFolder',
-        'useCustomDirectory',
-        'askSaveEachTime'
-      ]);
-      useCustomDir = data.useDefaultDownloadFolder === true && data.useCustomDirectory === true;
-      askSave = data.askSaveEachTime === true && !useCustomDir;
-    }
-  } catch (e) {
-    console.warn('[FVD Offscreen] storage read failed:', e && e.message ? e.message : e);
-  }
-
-  if (useCustomDir && typeof fvdWriteBlobToDirectory === 'function') {
-    try {
-      const blob = await fetch(blobUrl).then(r => r.blob());
-      const ok = await fvdWriteBlobToDirectory(blob, safeName);
-      if (ok) return;
-    } catch (e) {
-      console.warn('[FVD Offscreen] custom folder write failed:', e && e.message ? e.message : e);
-    }
-  }
-
-  // Download from THIS document — blob: URLs are invalid in the service worker
+  // Firefox desktop: the engine iframe of the background page has the downloads API.
   if (typeof chrome !== 'undefined' && chrome.downloads && typeof chrome.downloads.download === 'function') {
+    let useCustomDir = false;
+    let askSave = false;
+    try {
+      if (chrome.storage && chrome.storage.local) {
+        const data = await chrome.storage.local.get([
+          'useDefaultDownloadFolder',
+          'useCustomDirectory',
+          'askSaveEachTime'
+        ]);
+        useCustomDir = data.useDefaultDownloadFolder === true && data.useCustomDirectory === true;
+        askSave = data.askSaveEachTime === true && !useCustomDir;
+      }
+    } catch (e) {
+      console.warn('[FVD Offscreen] storage read failed:', e && e.message ? e.message : e);
+    }
+
+    if (useCustomDir && typeof fvdWriteBlobToDirectory === 'function') {
+      try {
+        const blob = await blobForDelivery(blobUrl, knownBlob);
+        const ok = !!(blob && await fvdWriteBlobToDirectory(blob, safeName));
+        if (ok) return;
+      } catch (e) {
+        console.warn('[FVD Offscreen] custom folder write failed:', e && e.message ? e.message : e);
+      }
+    }
+
+    // Download from THIS document — the blob: URL belongs to this context
     await chrome.downloads.download({
       url: blobUrl,
       filename: safeName,
@@ -445,14 +461,34 @@ async function deliverDownload(blobUrl, filename, downloadId) {
     return;
   }
 
-  const res = await chrome.runtime.sendMessage({
-    type: 'SAVE_DOWNLOAD_FILE',
-    blobUrl,
-    filename: safeName
-  });
-  if (!res || res.status === 'error') {
-    throw new Error((res && res.error) || 'Could not save file');
+  // Chrome runs this engine in an OFFSCREEN document, where chrome.downloads does not exist
+  // (chrome.runtime is the only API there) and a save-link page could never be clicked. The
+  // service worker does have the download manager, so a tracked download is handed over there
+  // BEFORE any save-link fallback - otherwise the finished file was silently lost while the
+  // download still reported success. An engine page holding an untracked blob (the Android
+  // tab) keeps its own tap-to-save link instead.
+  let lastSaveError = null;
+  if (downloadId && typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: 'SAVE_DOWNLOAD_FILE',
+        blobUrl,
+        filename: safeName
+      });
+      if (res && res.status !== 'error') return;
+      lastSaveError = (res && res.error) || null;
+    } catch (e) {
+      lastSaveError = e && e.message ? e.message : null;
+    }
   }
+
+  // No download manager at all (Firefox for Android): the engine runs in a real tab, so a
+  // tap-to-save link there is exactly the right ending.
+  if (!FVD_DL_API) {
+    return deliverDownloadAsSaveLink(blobUrl, safeName);
+  }
+
+  throw new Error(lastSaveError || 'Could not save the downloaded file.');
 }
 
 /** Remux MPEG-TS HLS segments into a playable MP4 using mux.js (included in lib/) */
@@ -512,6 +548,42 @@ function looksLikeFmp4(buffer) {
   const type = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
   return type === 'ftyp' || type === 'styp' || type === 'moof' || type === 'sidx' ||
     type === 'emsg' || type === 'moov' || type === 'free';
+}
+
+/** True when the first bytes are an error page, a manifest or JSON - not video data. */
+function isMediaErrorBody(buffer) {
+  if (!buffer) return true;
+  const length = buffer.byteLength || buffer.size || 0;
+  if (!length) return true;
+  const bytes = headBytes(buffer, 200);
+  if (!bytes || !bytes.length) return false;
+  let text = '';
+  for (let i = 0; i < bytes.length; i++) text += String.fromCharCode(bytes[i]);
+  const head = text.trimStart().toLowerCase();
+  return head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<head') ||
+    head.startsWith('<body') || head.startsWith('<script') || head.startsWith('<?xml') ||
+    head.startsWith('<mpd') || head.startsWith('{') || head.startsWith('[') ||
+    head.startsWith('#extm3u');
+}
+
+/**
+ * A merged HLS/DASH download has to start with a container signature. Without this check a
+ * stream whose segments were all served as HTML error pages reached 100 % and was saved as
+ * an unplayable file.
+ */
+async function assertPlayableBlob(blob) {
+  if (!blob || !blob.size) throw new Error('The download produced an empty file.');
+  const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+  if (!head.length) throw new Error('The download produced an empty file.');
+  const isTs = head[0] === 0x47;
+  const boxType = String.fromCharCode(head[4] || 0, head[5] || 0, head[6] || 0, head[7] || 0);
+  const isIsoBmff = ['ftyp', 'styp', 'moof', 'moov', 'sidx', 'free', 'emsg'].indexOf(boxType) !== -1;
+  const isEbml = head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3;
+  const isFlv = head[0] === 0x46 && head[1] === 0x4c && head[2] === 0x56;
+  const isMpegPs = head[0] === 0x00 && head[1] === 0x00 && head[2] === 0x01;
+  if (!isTs && !isIsoBmff && !isEbml && !isFlv && !isMpegPs) {
+    throw new Error('The downloaded parts do not form a playable video (the server probably sent an error page).');
+  }
 }
 
 function mergeHlsBuffers(buffers, segments, initSegment) {
@@ -610,10 +682,30 @@ function isEncryptedFmp4(buffer) {
   return false;
 }
 
+// A clear EXT-X-MAP starts with an ISO-BMFF box ('ftyp'/'styp'/'moov' at offset 4).
+// A packager may encrypt the media segments but leave the init section clear, and
+// decrypting that clear section destroys the only track headers the file has.
+function looksLikeMp4InitSection(buffer) {
+  if (!buffer) return false;
+  let bytes;
+  if (buffer instanceof ArrayBuffer) bytes = new Uint8Array(buffer);
+  else if (ArrayBuffer.isView(buffer)) bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  else return false;
+  if (bytes.length < 8) return false;
+  const box = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
+  return box === 'ftyp' || box === 'styp' || box === 'moov' || box === 'free' || box === 'skip';
+}
+
 function hexToBytes(hex) {
-  const bytes = new Uint8Array(hex.length / 2);
+  // An odd number of digits used to build a Uint8Array of length n/2, which throws
+  // "Invalid typed array length" for an IV such as 0x1A2B3. Reject it readably instead.
+  const clean = String(hex || '').trim().replace(/^0x/i, '');
+  if (!clean || clean.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(clean)) {
+    throw new Error('Invalid AES IV in playlist (not a hex string).');
+  }
+  const bytes = new Uint8Array(clean.length / 2);
   for (let i = 0; i < bytes.length; i++) {
-    bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+    bytes[i] = parseInt(clean.substr(i * 2, 2), 16);
   }
   return bytes;
 }
@@ -634,10 +726,22 @@ function parseHlsKeyLine(line, targetPlaylistUrl) {
   }
   const uriMatch = line.match(/URI="([^"]+)"/);
   if (!uriMatch) return null;
+  // A non-identity KEYFORMAT (FairPlay, Widevine) is not a raw AES key we can use, so say
+  // so once instead of decoding garbage deep in the segment retry loop.
+  const keyFormatMatch = line.match(/KEYFORMAT="([^"]+)"/i);
+  if (keyFormatMatch && keyFormatMatch[1].trim().toLowerCase() !== 'identity') {
+    throw new Error('This stream uses ' + keyFormatMatch[1] + ' encryption, which cannot be downloaded.');
+  }
   const keyUrl = new URL(uriMatch[1], targetPlaylistUrl).href;
   let iv = null;
   const ivMatch = line.match(/IV=0x([0-9a-fA-F]+)/i);
-  if (ivMatch) iv = hexToBytes(ivMatch[1]);
+  if (ivMatch) {
+    const hexIv = ivMatch[1];
+    if (hexIv.length > 32) throw new Error('Invalid AES IV in playlist (longer than 128 bits).');
+    // RFC 8216 writes the IV as a 128-bit big-endian value: 0x1A2B means 0x0000...1A2B,
+    // NOT "use the media sequence instead" (which decrypted every segment to garbage).
+    iv = hexToBytes(hexIv.padStart(32, '0'));
+  }
   return { keyUrl, iv };
 }
 
@@ -690,6 +794,16 @@ function parseHlsPlaylist(text, targetPlaylistUrl) {
   let mediaSequence = 0;
   let currentKeyInfo = null;
   let isLive = !text.includes('#EXT-X-ENDLIST');
+  // A master playlist may declare the key once with EXT-X-SESSION-KEY and then carry media
+  // playlists with no EXT-X-KEY at all. Without this the segments were merged encrypted and
+  // the saved file could never play.
+  for (const rawSessionLine of lines) {
+    const sessionLine = rawSessionLine.trim();
+    if (sessionLine.startsWith('#EXT-X-SESSION-KEY:')) {
+      currentKeyInfo = parseHlsKeyLine(sessionLine, targetPlaylistUrl);
+      break;
+    }
+  }
   // Fragmented MP4 HLS declares the initialization segment once; without it the
   // concatenated media segments have no track headers and will not play.
   let initSegmentUrl = null;
@@ -805,30 +919,60 @@ async function runHlsDownload(downloadId, playlistUrl, filename, pageReferer, ta
 
     if (text.includes('#EXT-X-STREAM-INF')) {
       const lines = text.split('\n');
+      // CMAF ladders often keep audio in a separate rendition (#EXT-X-MEDIA ... URI=).
+      // Picking such a variant without merging its audio produced a silent video that
+      // still reported 100 % success. Prefer a muxed variant and refuse clearly when
+      // the master offers nothing but separate-audio variants.
+      const externalAudioGroups = new Set();
+      for (const rawMediaLine of lines) {
+        const mediaLine = rawMediaLine.trim();
+        if (!mediaLine.startsWith('#EXT-X-MEDIA:')) continue;
+        const typeMatch = mediaLine.match(/TYPE=([^,\s]+)/);
+        if (!typeMatch || typeMatch[1].toUpperCase() !== 'AUDIO') continue;
+        if (!/URI=(?:"[^"]*"|[^,\s]+)/.test(mediaLine)) continue;
+        const groupMatch = mediaLine.match(/GROUP-ID="([^"]+)"/) || mediaLine.match(/GROUP-ID=([^,\s]+)/);
+        if (groupMatch) externalAudioGroups.add(groupMatch[1]);
+      }
       let maxBw = 0;
       let bestStreamPath = '';
+      let maxExternalBw = 0;
+      let externalStreamPath = '';
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i].trim();
         if (line.startsWith('#EXT-X-STREAM-INF')) {
           const bwMatch = line.match(/BANDWIDTH=(\d+)/);
           const bw = bwMatch ? parseInt(bwMatch[1], 10) : 1;
+          const audioMatch = line.match(/AUDIO="([^"]+)"/) || line.match(/AUDIO=([^,\s]+)/);
+          const needsExternalAudio = !!(audioMatch && externalAudioGroups.has(audioMatch[1]));
           for (let j = i + 1; j < lines.length; j++) {
             const nextLine = lines[j].trim();
             if (nextLine && !nextLine.startsWith('#')) {
-              if (bw >= maxBw) { maxBw = bw; bestStreamPath = nextLine; }
+              if (needsExternalAudio) {
+                if (bw >= maxExternalBw) { maxExternalBw = bw; externalStreamPath = nextLine; }
+              } else if (bw >= maxBw) {
+                maxBw = bw;
+                bestStreamPath = nextLine;
+              }
               break;
             }
           }
         }
       }
+      if (!bestStreamPath && externalStreamPath) {
+        throw new Error('This stream keeps its audio in a separate track, which cannot be merged into one playable file yet. Try another quality or site.');
+      }
       if (bestStreamPath) {
         if (!await waitIfPaused(dl)) return;
-        targetPlaylistUrl = new URL(bestStreamPath, playlistUrl).href;
+        // Resolve against the FINAL master URL: a token CDN redirects /master.m3u8 to
+        // /hls/<id>/index.m3u8, and the relative variant path is only correct there.
+        targetPlaylistUrl = new URL(bestStreamPath, targetPlaylistUrl).href;
         await primeStreamRefererHosts(downloadId, [hostOfStreamUrl(targetPlaylistUrl)], pageReferer);
         const sub = await fetchPlaylistText(downloadId, targetPlaylistUrl, pageReferer, tabId, fetchSignal);
         if (!sub) throw new Error('Could not load sub-playlist.');
         if (dl.status === 'cancelled') return;
         text = sub.text;
+        // Segments resolve against where the sub-playlist actually came from.
+        targetPlaylistUrl = sub.url || targetPlaylistUrl;
       }
     }
 
@@ -857,7 +1001,9 @@ async function runHlsDownload(downloadId, playlistUrl, filename, pageReferer, ta
     // Fragmented MP4 streams need their init segment in front of the media segments.
     // It is tiny (a few KB) and the file is unplayable without it.
     let initSegmentBuffer = null;
+    const keyCache = new Map();
     if (initSegmentUrl) {
+      let initFatal = null;
       try {
         const initHeaders = initSegmentRange
           ? { Range: `bytes=${initSegmentRange.start}-${initSegmentRange.end}` }
@@ -868,13 +1014,48 @@ async function runHlsDownload(downloadId, playlistUrl, filename, pageReferer, ta
           headers: initHeaders,
           ...refererOpt
         });
-        if (initRes.ok || initRes.status === 206) initSegmentBuffer = await initRes.arrayBuffer();
-        else console.warn('[FVD Offscreen] Init segment fetch failed (HTTP ' + initRes.status + ')');
+        // A ranged init request answered with 200 carries the whole resource, not the
+        // initialisation section, so continuing would save an unplayable file.
+        if (initSegmentRange && initRes.status !== 206) {
+          throw new Error('the server ignored the init-segment byte range (HTTP ' + initRes.status + ')');
+        }
+        if (initRes.ok || initRes.status === 206) {
+          const initAb = await initRes.arrayBuffer();
+          if (isMediaErrorBody(initAb)) {
+            throw new Error('the init segment was an error page');
+          }
+          initSegmentBuffer = initAb;
+        } else {
+          throw new Error('HTTP ' + initRes.status);
+        }
       } catch (e) {
         if (e && e.name === 'AbortError') return;
+        initFatal = e;
         console.warn('[FVD Offscreen] Init segment fetch failed:', e && e.message);
       }
       if (dl.status === 'cancelled') return;
+      // Without the initialisation section an fMP4 file has no track headers, so it is
+      // not worth reporting a success.
+      if (initFatal) {
+        throw new Error('Could not load the stream initialisation segment: ' + (initFatal.message || initFatal));
+      }
+    }
+
+    // RFC 8216: an EXT-X-KEY applies to the Media Initialization Section too. The init
+    // segment used to be prepended still encrypted, which no player can open.
+    if (initSegmentBuffer && segments[0] && segments[0].keyInfo && !looksLikeMp4InitSection(initSegmentBuffer)) {
+      try {
+        initSegmentBuffer = await resolveSegmentBuffer(
+          initSegmentBuffer,
+          { keyInfo: segments[0].keyInfo, sequence: segments[0].sequence || 0 },
+          keyCache,
+          pageReferer,
+          pageFetch
+        );
+      } catch (e) {
+        if (e && e.name === 'AbortError') return;
+        throw new Error('Could not decrypt the stream initialisation segment (EXT-X-MAP): ' + (e && e.message ? e.message : e));
+      }
     }
 
     const total = segments.length;
@@ -885,7 +1066,6 @@ async function runHlsDownload(downloadId, playlistUrl, filename, pageReferer, ta
 
     // 3. Download segments — moderate concurrency + repair pass (CDN-friendly)
     const buffers = new Array(total);
-    const keyCache = new Map();
     let completed = 0;
     let totalLoadedBytes = 0;
     let currentLoadedSec = 0;
@@ -965,7 +1145,17 @@ async function runHlsDownload(downloadId, playlistUrl, filename, pageReferer, ta
             ...refererOpt
           });
           if (!segRes.ok && segRes.status !== 206) throw new Error(`Segment ${idx} fetch failed (HTTP ${segRes.status})`);
+          // 200 on a ranged request means the server ignored the range and sent the whole
+          // resource; concatenating those produced a file many times the real size.
+          if (seg.byteRange && segRes.status !== 206) {
+            throw new Error(`Segment ${idx} ignored the byte-range request (HTTP ${segRes.status})`);
+          }
           let ab = await segRes.arrayBuffer();
+          // Signed segment URLs that have expired answer 200 with an HTML error page.
+          // Concatenating that produced a "100 % complete" file no player could open.
+          if (isMediaErrorBody(ab)) {
+            throw new Error('Segment ' + idx + ' was not video data (the server sent an error page)');
+          }
           if (seg.keyInfo) {
             ab = await resolveSegmentBuffer(ab, seg, keyCache, pageReferer, pageFetch);
           }
@@ -1065,12 +1255,13 @@ async function runHlsDownload(downloadId, playlistUrl, filename, pageReferer, ta
     dl.totalBytes = mergedBlob.size;
 
     console.log(`[FVD Offscreen] Merged blob size: ${mergedBlob.size} bytes (${formatBytes(mergedBlob.size)})`);
+    await assertPlayableBlob(mergedBlob);
 
     const blobUrl = URL.createObjectURL(mergedBlob);
     const savedFilename = (mergedBlob.type === 'video/mp2t' && filename.endsWith('.mp4'))
       ? filename.replace(/\.mp4$/i, '.ts') : filename;
     try {
-      await deliverDownload(blobUrl, savedFilename, downloadId);
+      await deliverDownload(blobUrl, savedFilename, downloadId, mergedBlob);
     } finally {
       releaseBlobUrlLater(blobUrl);
     }
@@ -1136,7 +1327,7 @@ async function runBufferDownload(downloadId, buffer, filename) {
 
     const blobUrl = URL.createObjectURL(mergedBlob);
     try {
-      await deliverDownload(blobUrl, filename, downloadId);
+      await deliverDownload(blobUrl, filename, downloadId, mergedBlob);
     } finally {
       releaseBlobUrlLater(blobUrl);
     }
@@ -1421,10 +1612,11 @@ async function runDashDownload(downloadId, mpdUrl, filename, pageReferer) {
 
     const mergedBlob = new Blob(buffers.filter(Boolean), { type: 'video/mp4' });
     dl.totalBytes = mergedBlob.size;
+    await assertPlayableBlob(mergedBlob);
     const blobUrl = URL.createObjectURL(mergedBlob);
     const savedFilename = filename.toLowerCase().endsWith('.mp4') ? filename : filename.replace(/\.\w+$/, '') + '.mp4';
     try {
-      await deliverDownload(blobUrl, savedFilename, downloadId);
+      await deliverDownload(blobUrl, savedFilename, downloadId, mergedBlob);
     } finally {
       releaseBlobUrlLater(blobUrl);
     }
@@ -1519,21 +1711,15 @@ async function runGenericDownload(downloadId, fileUrl, filename, pageReferer, ta
     const contentLength = parseInt(res.headers.get('content-length') || '0', 10);
     const hasLength = contentLength > 0;
     const total = hasLength ? contentLength : 0;
+    dl.isDirect = true;
+    dl.downloadTotalBytes = total;
     dl.total = hasLength ? total : 1;
-    // för okänd längd – fejka 1-95% under nedladdning så användaren ser levande progress
-    if (!hasLength) {
-      fakeTimer = setInterval(() => {
-        if (dl.status !== 'downloading') return;
-        if (dl.percent < 95) {
-          dl.percent = Math.min(95, dl.percent + 1);
-          reportProgressFor(dl);
-        }
-      }, 350);
-    }
 
     const reader = res.body ? res.body.getReader() : null;
     const chunks = [];
     let received = 0;
+    const startedAt = Date.now();
+    let lastReportAt = 0;
 
     if (reader) {
       while (true) {
@@ -1552,11 +1738,18 @@ async function runGenericDownload(downloadId, fileUrl, filename, pageReferer, ta
           received += value.byteLength;
           dl.totalBytes = received;
           dl.completed = 1;
+          const now = Date.now();
           if (hasLength) {
             dl.percent = Math.min(99, Math.round((received / total) * 100));
+            const elapsedSec = (now - startedAt) / 1000;
+            if (elapsedSec >= 0.5 && received > 0 && total > received) {
+              dl.etaSec = Math.max(0, Math.round((total - received) / (received / elapsedSec)));
+            }
           }
-          // vid okänd längd drivs percent av fakeTimer, men uppdatera bytes ändå
-          if (hasLength || received % (256*1024) < 65536) reportProgressFor(dl);
+          if (now - lastReportAt >= 400) {
+            lastReportAt = now;
+            reportProgressFor(dl);
+          }
         }
       }
     } else {
@@ -1604,7 +1797,7 @@ async function runGenericDownload(downloadId, fileUrl, filename, pageReferer, ta
 
     const blobUrl = URL.createObjectURL(mergedBlob);
     try {
-      await deliverDownload(blobUrl, filename, downloadId);
+      await deliverDownload(blobUrl, filename, downloadId, mergedBlob);
     } finally {
       releaseBlobUrlLater(blobUrl);
     }
@@ -1622,7 +1815,6 @@ async function runGenericDownload(downloadId, fileUrl, filename, pageReferer, ta
       duration: dl.totalDurationFormatted || 'Video'
     });
   } catch (err) {
-    if (fakeTimer) clearInterval(fakeTimer);
     cleanupDownloadAbort(downloadId);
     console.error('[FVD Offscreen] Generic error:', err);
     if (dl.status === 'cancelled' || err.name === 'AbortError') {
@@ -1632,6 +1824,10 @@ async function runGenericDownload(downloadId, fileUrl, filename, pageReferer, ta
     dl.status = 'error';
     dl.error = err.message || 'Download failed';
     reportProgressFor(dl);
+  } finally {
+    // Every early return (cancel, pause abort, HTML page) used to leave the 350 ms fake
+    // progress interval alive for the lifetime of the document.
+    if (fakeTimer) { clearInterval(fakeTimer); fakeTimer = null; }
   }
 }
 
@@ -1683,6 +1879,13 @@ async function runChunkedDownload(downloadId, fileUrl, filename, pageReferer, th
   reportProgressFor(dl);
 
   const fetchSignal = getAbortSignal(downloadId);
+  // A chunk that fails rejects Promise.all while its siblings keep reading. This controller
+  // stops them, so an abandoned run cannot keep burning bandwidth or writing progress on top
+  // of the single-stream fallback that has already taken over.
+  const chunkAbort = new AbortController();
+  const abortChunks = () => { try { chunkAbort.abort(); } catch (e) {} };
+  try { fetchSignal.addEventListener('abort', abortChunks, { once: true }); } catch (e) {}
+  let merged = false;
 
   try {
     await primeStreamRefererHosts(downloadId, [hostOfStreamUrl(fileUrl)], pageReferer);
@@ -1730,16 +1933,38 @@ async function runChunkedDownload(downloadId, fileUrl, filename, pageReferer, th
     // ── Step 4: Fetch all chunks in parallel ──
     const chunkBuffers = new Array(numThreads).fill(null);
     let bytesReceived = 0;
+    dl.isDirect = true;
+    dl.downloadTotalBytes = contentLength;
+    const chunkStartedAt = Date.now();
+    let lastChunkReportAt = 0;
+
+    const updateChunkProgress = () => {
+      const now = Date.now();
+      dl.totalBytes = bytesReceived;
+      dl.percent = Math.min(99, Math.round((bytesReceived / contentLength) * 100));
+      const elapsedSec = (now - chunkStartedAt) / 1000;
+      if (elapsedSec >= 0.5 && bytesReceived > 0 && contentLength > bytesReceived) {
+        dl.etaSec = Math.max(0, Math.round((contentLength - bytesReceived) / (bytesReceived / elapsedSec)));
+      }
+      if (now - lastChunkReportAt >= 400) {
+        lastChunkReportAt = now;
+        reportProgressFor(dl);
+      }
+    };
 
     const fetchChunk = async ({ start, end, index }) => {
       const chunkRes = await fetchWithReferer(fileUrl, {
         cache: 'no-store',
-        signal: fetchSignal,
+        signal: chunkAbort.signal,
         pageReferer: pageReferer || null,
         headers: { 'Range': `bytes=${start}-${end}` }
       });
-      if (!chunkRes.ok && chunkRes.status !== 206) {
-        throw new Error(`Chunk ${index} failed (HTTP ${chunkRes.status})`);
+      // 200 means the server ignored Range and sent the WHOLE file. Accepting that stored the
+      // complete video in every chunk, and the merge produced N copies of the file.
+      if (chunkRes.status !== 206) {
+        throw new Error(chunkRes.status === 200
+          ? 'RANGE_IGNORED:' + index
+          : `Chunk ${index} failed (HTTP ${chunkRes.status})`);
       }
 
       const reader = chunkRes.body ? chunkRes.body.getReader() : null;
@@ -1753,18 +1978,14 @@ async function runChunkedDownload(downloadId, fileUrl, filename, pageReferer, th
           if (value) {
             parts.push(value);
             bytesReceived += value.byteLength;
-            dl.totalBytes = bytesReceived;
-            dl.percent = Math.min(99, Math.round((bytesReceived / contentLength) * 100));
-            reportProgressFor(dl);
+            updateChunkProgress();
           }
         }
       } else {
         const ab = await chunkRes.arrayBuffer();
         parts.push(new Uint8Array(ab));
         bytesReceived += ab.byteLength;
-        dl.totalBytes = bytesReceived;
-        dl.percent = Math.min(99, Math.round((bytesReceived / contentLength) * 100));
-        reportProgressFor(dl);
+        updateChunkProgress();
       }
       // Concatenate this chunk's parts into one Uint8Array
       const totalLen = parts.reduce((s, p) => s + p.byteLength, 0);
@@ -1774,12 +1995,19 @@ async function runChunkedDownload(downloadId, fileUrl, filename, pageReferer, th
         buf.set(p instanceof Uint8Array ? p : new Uint8Array(p), offset);
         offset += p.byteLength;
       }
+      const expected = end - start + 1;
+      if (buf.byteLength !== expected) {
+        throw new Error(`Chunk ${index} incomplete (${buf.byteLength} of ${expected} bytes)`);
+      }
       chunkBuffers[index] = buf;
     };
 
     await Promise.all(ranges.map(fetchChunk));
 
     if (dl.status === 'cancelled') return;
+    if (chunkBuffers.some((part) => !part)) {
+      throw new Error('One or more parts of the file did not arrive');
+    }
 
     // ── Step 5: Merge all chunks IN ORDER into a single Blob ──
     dl.status = 'merging';
@@ -1788,12 +2016,13 @@ async function runChunkedDownload(downloadId, fileUrl, filename, pageReferer, th
 
     const mergedBlob = new Blob(chunkBuffers.filter(Boolean), { type: mimeForContainer(filename) });
     dl.totalBytes = mergedBlob.size;
+    merged = true;
     console.log(`[FVD Chunked] Merged ${numThreads} chunks → ${mergedBlob.size} bytes`);
 
     // ── Step 6: Deliver as single file download ──
     const blobUrl = URL.createObjectURL(mergedBlob);
     try {
-      await deliverDownload(blobUrl, filename, downloadId);
+      await deliverDownload(blobUrl, filename, downloadId, mergedBlob);
     } finally {
       releaseBlobUrlLater(blobUrl);
     }
@@ -1812,16 +2041,32 @@ async function runChunkedDownload(downloadId, fileUrl, filename, pageReferer, th
     });
 
   } catch (err) {
+    abortChunks();
     cleanupDownloadAbort(downloadId);
+    const message = err && err.message ? err.message : '';
     console.error('[FVD Chunked] Error:', err);
-    if (dl.status === 'cancelled' || err.name === 'AbortError') {
+    if (dl.status === 'cancelled') {
       activeDownloadsMap.delete(downloadId);
       return;
     }
-    // Fallback: retry as single stream
+    // The bytes are already merged: only the save failed. Downloading the whole file again
+    // would be pure waste, so surface the save error instead of restarting from byte zero.
+    if (merged) {
+      dl.status = 'error';
+      dl.error = message || 'The file was downloaded but could not be saved.';
+      reportProgressFor(dl);
+      return;
+    }
+    if (err && err.name === 'AbortError') {
+      activeDownloadsMap.delete(downloadId);
+      return;
+    }
+    // Fallback: retry as single stream. A server that ignores Range lands here too.
     console.warn('[FVD Chunked] Falling back to single-stream download');
     activeDownloadsMap.delete(downloadId);
     await runGenericDownload(downloadId, fileUrl, filename, pageReferer, tabId);
+  } finally {
+    try { fetchSignal.removeEventListener('abort', abortChunks); } catch (e) {}
   }
 }
 
@@ -1886,5 +2131,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   } else if (message.type === 'GET_ALL_OFFSCREEN') {
     sendResponse({ states: Array.from(activeDownloadsMap.values()) });
   }
-  return true;
+  // Every branch above answers synchronously. Returning true for an unknown message kept a
+  // message port open that never answered (the sender then saw "The message port closed
+  // before a response was received"), so unmatched types are declined here.
+  return false;
 });

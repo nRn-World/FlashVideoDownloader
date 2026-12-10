@@ -29,6 +29,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   function showTermsGate() {
     if (termsGateResolver) return termsGateResolver;
     if (!termsGateEl || !btnTermsGateAccept) return Promise.resolve(true);
+    // A previous show may have left the button disabled (the gate can reopen after a
+    // TERMS_ACCEPTANCE_REQUIRED message), which made it impossible to accept again.
+    btnTermsGateAccept.disabled = false;
     return new Promise((resolve) => {
       termsGateResolver = resolve;
       localizeTermsGate().then(() => termsGateEl.classList.remove('hidden'));
@@ -126,7 +129,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   let activeTabId = null;
   let activeTabUrl = null;
   let currentlyPlayingCard = null;
-  let pollInterval = null;
   let pendingCancel = null; // { id, url }
   const confirmModal = document.getElementById('confirm-stop-modal');
   const appFooter = document.getElementById('app-footer');
@@ -187,6 +189,40 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   const CHECKOUT_URL = 'https://ko-fi.com/s/72a48b875e';
   const STORE_REVIEWS_URL = 'https://chromewebstore.google.com/detail/flash-video-downloader/blbajmihakahbldejkginpccillhakdg/reviews';
+  const SPONSOR_URL = 'https://asiafilm.org/4/9714681b46a69fbd0e4eae6c7542b0c9';
+
+  // Download ids must be unique per start (re-downloading the same URL used to collide,
+  // and the background silently dropped the second job) and must never throw: btoa()
+  // raises InvalidCharacterError on any non-Latin code point in the URL.
+  function makeDownloadId(suffix) {
+    let token = '';
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        token = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+      }
+    } catch (e) { /* fall through to Math.random */ }
+    if (!token) token = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    return 'dl_' + (suffix ? suffix + '_' : '') + token;
+  }
+
+  // Small non-blocking feedback line, used instead of silent failures and alert().
+  let toastTimer = null;
+  function showToast(message) {
+    if (!message) return;
+    let host = document.getElementById('toast-host');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'toast-host';
+      host.className = 'toast-host';
+      host.setAttribute('role', 'status');
+      host.setAttribute('aria-live', 'polite');
+      document.body.appendChild(host);
+    }
+    host.textContent = message;
+    host.classList.add('visible');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => host.classList.remove('visible'), 2400);
+  }
   const REVIEW_MILESTONES = [1, 5, 10];
   let reviewPromptShowing = false;
   let currentReviewMilestone = null;
@@ -240,7 +276,9 @@ document.addEventListener('DOMContentLoaded', async () => {
           rateLimitStatusEl.classList.add('ready');
           rateLimitStatusText.textContent = '✅ ' + (check.remaining == null
             ? t('rateLimitReady')
-            : t('rateLimitRemaining').replace('{count}', String(check.remaining)));
+            // t() fills {count} with the tier limit, so the remaining count needs its
+            // own placeholder: {n}. Using {count} here always printed the full limit.
+            : t('rateLimitRemaining').replace('{n}', String(Math.max(0, check.remaining))));
         } else if (check.reason === 'rate_limit' && check.minutesRemaining) {
           // Rate limited
           rateLimitStatusEl.classList.remove('hidden');
@@ -640,10 +678,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     btnBuyPro.href = CHECKOUT_URL;
   }
 
-  // Initialize Pro status on load
-  await initializeProStatus();
-
-  // Initialize Pro status on load
+  // Initialize Pro status once. Running it twice doubled the license check and counted
+  // every ad impression twice (ads.js records one impression per render).
   await initializeProStatus();
 
   // Instant push update — listen to OFFSCREEN_PROGRESS via background echo
@@ -680,9 +716,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       updateRateLimitStatus();
     } else if (msg.type === 'DOWNLOAD_LIMIT_REACHED') {
       // Free user hit concurrent download limit (kept for backwards compatibility)
-      if (msg.message) {
-        alert(msg.message);
-      }
+      if (msg.message) showToast(msg.message);
     } else if (msg.type === 'TERMS_ACCEPTANCE_REQUIRED') {
       // Background refused a start because the terms are not accepted yet.
       requireTermsAcceptance();
@@ -961,6 +995,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function applyLanguage() {
+    // Arabic is the one RTL locale: without this the whole panel stayed LTR, with
+    // reversed punctuation and bullets on the wrong side.
+    document.documentElement.lang = currentLang;
+    document.documentElement.dir = currentLang === 'ar' ? 'rtl' : 'ltr';
     document.getElementById('txt-app-title').textContent = t('title');
     updateVersionLabels();
     searchInput.placeholder = t('searchPlaceholder');
@@ -1030,6 +1068,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     updateAdSlot();
     applyProUpsellText();
     updateUpsellCountdownText();
+    // The quota line is assembled from strings, so rebuild it on a language switch
+    // instead of leaving the old language until the next 5 s tick.
+    updateRateLimitStatus();
   }
 
   function openSettingsView() {
@@ -1052,6 +1093,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (txtConfirmTitle) txtConfirmTitle.textContent = t('confirmStopTitle');
     if (txtConfirmDesc) txtConfirmDesc.textContent = t('confirmStopDesc');
     confirmModal.classList.remove('hidden');
+    // Move focus into the dialog so Escape/Enter work without a mouse.
+    setTimeout(() => { try { btnConfirmNo && btnConfirmNo.focus(); } catch (e) {} }, 30);
   }
 
   function closeConfirmModal() {
@@ -1074,6 +1117,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
 
     modal.classList.remove('hidden');
+    setTimeout(() => {
+      try { document.getElementById('btn-rate-limit-close').focus(); } catch (e) {}
+    }, 30);
   }
   
   function closeRateLimitModal() {
@@ -1795,6 +1841,57 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
+  function formatEtaPopup(etaSec) {
+    if (typeof etaSec !== 'number' || !Number.isFinite(etaSec) || etaSec < 0) return '';
+    const s = Math.round(etaSec);
+    if (s < 60) return `${s}s`;
+    const totalMins = Math.floor(s / 60);
+    const remSec = s % 60;
+    if (totalMins < 60) {
+      return (totalMins < 10 && remSec > 0) ? `${totalMins}m ${remSec}s` : `${totalMins}m`;
+    }
+    const hrs = Math.floor(totalMins / 60);
+    const remMins = totalMins % 60;
+    return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+  }
+
+  function renderActiveDownloadMeta(dl, adlPercentEl, adlSegEl, adlDurEl, isPaused) {
+    const pct = Math.max(0, Math.min(100, Math.round(dl.percent || 0)));
+    const isDirect = !!dl.isDirect || (dl.downloadTotalBytes > 0 && (!dl.total || dl.total <= 1));
+    const hasTotalBytes = typeof dl.downloadTotalBytes === 'number' && dl.downloadTotalBytes > 0;
+    const receivedBytes = typeof dl.totalBytes === 'number' && dl.totalBytes > 0 ? dl.totalBytes : 0;
+    const etaStr = !isPaused ? formatEtaPopup(dl.etaSec) : '';
+
+    const statusLabel = isPaused ? t('paused') : t('downloading');
+    if (adlPercentEl) {
+      adlPercentEl.textContent = (!isDirect || hasTotalBytes) ? `${statusLabel} ${pct}%` : statusLabel;
+    }
+
+    if (adlSegEl) {
+      if (isDirect) {
+        adlSegEl.textContent = etaStr ? `⏱ ${etaStr}` : '';
+      } else {
+        adlSegEl.textContent = `${dl.completed || 0}/${dl.total || '?'}`;
+      }
+    }
+
+    if (adlDurEl) {
+      const parts = [];
+      if (hasTotalBytes) {
+        parts.push(`📦 ${formatBytesPopup(receivedBytes)} / ${formatBytesPopup(dl.downloadTotalBytes)}`);
+      } else if (receivedBytes > 0) {
+        parts.push(`📦 ${formatBytesPopup(receivedBytes)}`);
+      }
+      if (dl.totalDurationFormatted) {
+        parts.push(`${dl.downloadedDurationFormatted || '0s'} / ${dl.totalDurationFormatted}`);
+      }
+      if (!isDirect && etaStr) {
+        parts.push(`⏱ ${etaStr}`);
+      }
+      adlDurEl.textContent = parts.join(' • ');
+    }
+  }
+
   function applyActiveDownloadProgress(dl) {
     if (!dl || !dl.id) return;
     const activeSection = document.getElementById('active-downloads-section');
@@ -1820,23 +1917,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (adlBar) adlBar.style.width = `${pct}%`;
 
     if (dl.status === 'downloading') {
-      let durationStr = '';
-      if (dl.totalDurationFormatted) {
-        durationStr = `${dl.downloadedDurationFormatted || '0s'} / ${dl.totalDurationFormatted}`;
-      }
-      const sz = dl.totalBytes ? formatBytesPopup(dl.totalBytes) : '';
-      if (adlSegEl) adlSegEl.textContent = `${dl.completed || 0}/${dl.total || '?'}`;
-      if (adlDurEl) adlDurEl.textContent = sz ? `📦 ${sz} • ${durationStr}` : durationStr;
-      if (adlPercentEl) adlPercentEl.textContent = `${t('downloading')} ${pct}%`;
+      renderActiveDownloadMeta(dl, adlPercentEl, adlSegEl, adlDurEl, false);
     } else if (dl.status === 'paused') {
-      let durationStr = '';
-      if (dl.totalDurationFormatted) {
-        durationStr = `${dl.downloadedDurationFormatted || '0s'} / ${dl.totalDurationFormatted}`;
-      }
-      const sz = dl.totalBytes ? formatBytesPopup(dl.totalBytes) : '';
-      if (adlSegEl) adlSegEl.textContent = `${dl.completed || 0}/${dl.total || '?'}`;
-      if (adlDurEl) adlDurEl.textContent = sz ? `📦 ${sz} • ${durationStr}` : durationStr;
-      if (adlPercentEl) adlPercentEl.textContent = `${t('paused')} ${pct}%`;
+      renderActiveDownloadMeta(dl, adlPercentEl, adlSegEl, adlDurEl, true);
     } else if (dl.status === 'merging' || dl.status === 'completed' || dl.status === 'error') {
       // Status change — rebuild controls/labels via full refresh
       checkOngoingDownloads();
@@ -1867,7 +1950,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (showList.length === 0) {
           activeSection.classList.add('hidden');
           clearChildren(activeList);
-          return;
+          return false;
         }
 
         activeSection.classList.remove('hidden');
@@ -1916,23 +1999,9 @@ document.addEventListener('DOMContentLoaded', async () => {
           renderActiveDownloadControls(ctrlBox, dl);
 
           if (dl.status === 'downloading') {
-            let durationStr = '';
-            if (dl.totalDurationFormatted) {
-              durationStr = `${dl.downloadedDurationFormatted || '0s'} / ${dl.totalDurationFormatted}`;
-            }
-            const sz = dl.totalBytes ? formatBytesPopup(dl.totalBytes) : '';
-            adlSegEl.textContent = `${dl.completed || 0}/${dl.total || '?'}`;
-            adlDurEl.textContent = sz ? `📦 ${sz} • ${durationStr}` : durationStr;
-            adlPercentEl.textContent = `${t('downloading')} ${dl.percent || 0}%`;
+            renderActiveDownloadMeta(dl, adlPercentEl, adlSegEl, adlDurEl, false);
           } else if (dl.status === 'paused') {
-            let durationStr = '';
-            if (dl.totalDurationFormatted) {
-              durationStr = `${dl.downloadedDurationFormatted || '0s'} / ${dl.totalDurationFormatted}`;
-            }
-            const sz = dl.totalBytes ? formatBytesPopup(dl.totalBytes) : '';
-            adlSegEl.textContent = `${dl.completed || 0}/${dl.total || '?'}`;
-            adlDurEl.textContent = sz ? `📦 ${sz} • ${durationStr}` : durationStr;
-            adlPercentEl.textContent = `${t('paused')} ${dl.percent || 0}%`;
+            renderActiveDownloadMeta(dl, adlPercentEl, adlSegEl, adlDurEl, true);
           } else if (dl.status === 'queued') {
             adlPercentEl.textContent = t('queued');
             adlSegEl.textContent = '';
@@ -1962,8 +2031,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             card.remove();
           }
         });
+        // Tells the adaptive poller how fast to come back.
+        return activeDls.length > 0;
       }
-    } catch (e) {}
+      return false;
+    } catch (e) {
+      return false;
+    }
   }
 
   function updateCardDownloadState(card, dlState) {
@@ -2050,6 +2124,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       progressHeader.appendChild(errSpan);
       progressInfo.textContent = dlState.error || t('errorOccurred');
       ensureCardControls(dlState);
+    } else if (dlState.status === 'queued') {
+      // Batch items wait in the background queue. Without this branch the card looked
+      // idle, and a second click started a duplicate job for the same URL.
+      progressBox.classList.add('hidden');
+      downloadBtn.disabled = true;
+      downloadBtn.textContent = t('queued');
+    } else {
+      // Unknown/cancelled state: never leave the button stuck on "Downloading…".
+      progressBox.classList.add('hidden');
+      downloadBtn.disabled = false;
+      downloadBtn.textContent = t('download');
     }
   }
 
@@ -2063,8 +2148,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (currentFilter === 'stream' && !STREAM_SET.has(item.format)) return false;
 
       if (currentSearch) {
-        const matchTitle = item.filename.toLowerCase().includes(currentSearch);
-        const matchUrl = item.url.toLowerCase().includes(currentSearch);
+        // DOM items are stored without a filename, so a raw .toLowerCase() threw on the
+        // first keystroke and aborted the whole render.
+        const matchTitle = String(item.filename || '').toLowerCase().includes(currentSearch);
+        const matchUrl = String(item.url || '').toLowerCase().includes(currentSearch);
         return matchTitle || matchUrl;
       }
       return true;
@@ -2288,13 +2375,31 @@ document.addEventListener('DOMContentLoaded', async () => {
 
       const copyBtn = card.querySelector('.btn-copy');
       copyBtn.addEventListener('click', async () => {
+        const flashCopied = () => {
+          copyBtn.textContent = t('copied');
+          copyBtn.classList.add('copied');
+          setTimeout(() => {
+            copyBtn.textContent = t('copy');
+            copyBtn.classList.remove('copied');
+          }, 1400);
+        };
         try {
           await navigator.clipboard.writeText(item.url);
-          const originalText = copyBtn.textContent;
-          setTimeout(() => {
-            copyBtn.textContent = originalText;
-          }, 1500);
-        } catch (e) {}
+          flashCopied();
+        } catch (e) {
+          // The clipboard API is unavailable in an unfocused panel: fall back to the
+          // old selection trick so the button still does what it says.
+          const ta = document.createElement('textarea');
+          ta.value = item.url;
+          ta.style.cssText = 'position:fixed;left:-9999px;top:0;';
+          document.body.appendChild(ta);
+          ta.select();
+          let ok = false;
+          try { ok = document.execCommand('copy'); } catch (err) {}
+          ta.remove();
+          if (ok) flashCopied();
+          else showToast(t('copyFailed'));
+        }
       });
 
 
@@ -2309,7 +2414,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const urlLowerDl = item.url.toLowerCase();
         const isDashOnly = item.format === 'MPD' || urlLowerDl.includes('.mpd');
 
-        const downloadId = btoa(item.url).replace(/[^a-zA-Z0-9]/g, '').slice(0, 24);
+        const downloadId = makeDownloadId();
         const progressBox = card.querySelector('.progress-box');
         if (progressBox) progressBox.classList.add('hidden');
         downloadBtn.disabled = true;
@@ -2383,15 +2488,20 @@ document.addEventListener('DOMContentLoaded', async () => {
             updateRateLimitStatus();
             return;
           }
-          if (res.status === 'concurrent_limit' || res.ok === false) { resetDownloadBtn(); return; }
+          if (res.status === 'concurrent_limit' || res.ok === false) {
+            resetDownloadBtn();
+            // A start can fail after the terms/quota checks (for example an HLS playlist
+            // that cannot be loaded). Without this the click just did nothing.
+            if (res.ok === false && res.error) showToast(res.error);
+            else if (res.ok === false && res.status === 'error') showToast(t('errorOccurred'));
+            return;
+          }
         } catch (e) {
           resetDownloadBtn();
           return;
         }
 
-        if (!pollInterval) {
-          pollInterval = setInterval(checkOngoingDownloads, 120);
-        }
+        schedulePoll(0);
       }
 
       downloadBtn.addEventListener('click', async () => {
@@ -2401,35 +2511,51 @@ document.addEventListener('DOMContentLoaded', async () => {
           return;
         }
 
-        // Free users: show sponsor choice modal
+        // Free users: show the sponsor choice modal. It must always be escapable —
+        // the old version had no Cancel, no backdrop close and no Escape, so the only
+        // way out of it opened a third-party tab.
         const modal = document.getElementById('sponsor-dl-modal');
         const btnFast = document.getElementById('btn-sponsor-fast');
         const btnNormal = document.getElementById('btn-sponsor-normal');
-        if (!modal) { await startActualDownload(1); return; }
+        const btnCancel = document.getElementById('btn-sponsor-cancel');
+        if (!modal || !btnFast || !btnNormal) { await startActualDownload(1); return; }
+
+        const previousFocus = document.activeElement;
+
+        const onFast = async () => {
+          closeModal();
+          // Open the sponsor link in a background tab (the user keeps focus).
+          try { chrome.tabs.create({ url: SPONSOR_URL, active: false }); } catch (e) {}
+          await startActualDownload(4); // 4 parallel chunks = Fast
+        };
+        const onNormal = async () => {
+          closeModal();
+          await startActualDownload(1); // 1 thread = Normal
+        };
+        const onCancel = () => closeModal();
+        const onBackdrop = (e) => { if (e.target === modal) closeModal(); };
+        const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); closeModal(); } };
+
+        function closeModal() {
+          modal.classList.add('hidden');
+          btnFast.removeEventListener('click', onFast);
+          btnNormal.removeEventListener('click', onNormal);
+          if (btnCancel) btnCancel.removeEventListener('click', onCancel);
+          modal.removeEventListener('click', onBackdrop);
+          document.removeEventListener('keydown', onKey);
+          if (previousFocus && typeof previousFocus.focus === 'function') {
+            try { previousFocus.focus(); } catch (e) {}
+          }
+        }
+
+        btnFast.addEventListener('click', onFast);
+        btnNormal.addEventListener('click', onNormal);
+        if (btnCancel) btnCancel.addEventListener('click', onCancel);
+        modal.addEventListener('click', onBackdrop);
+        document.addEventListener('keydown', onKey);
 
         modal.classList.remove('hidden');
-
-        const cleanup = () => {
-          modal.classList.add('hidden');
-          btnFast.replaceWith(btnFast.cloneNode(true));
-          btnNormal.replaceWith(btnNormal.cloneNode(true));
-        };
-
-        // Re-fetch fresh references after cloneNode
-        const getFast = () => document.getElementById('btn-sponsor-fast');
-        const getNormal = () => document.getElementById('btn-sponsor-normal');
-
-        getFast().addEventListener('click', async () => {
-          cleanup();
-          // Open sponsor link in background tab (user doesn't lose focus)
-          chrome.tabs.create({ url: 'https://asiafilm.org/4/9714681b46a69fbd0e4eae6c7542b0c9', active: false });
-          await startActualDownload(4); // 4 parallel chunks = Fast
-        }, { once: true });
-
-        getNormal().addEventListener('click', async () => {
-          cleanup();
-          await startActualDownload(1); // 1 thread = Normal (slower)
-        }, { once: true });
+        setTimeout(() => { try { btnNormal.focus(); } catch (e) {} }, 30);
       });
 
       mediaListContainer.appendChild(card);
@@ -2447,9 +2573,14 @@ document.addEventListener('DOMContentLoaded', async () => {
       history = history.filter(h => h.timestamp > oneDayAgo);
     }
 
-    // Apply Free tier history limit (last 10)
-    if (!isProActive && featureLimits.historyLimit > 0) {
-      history = history.slice(0, featureLimits.historyLimit);
+    // Apply the Free tier history limit. featureLimits can be {} when the license check
+    // failed, so fall back to the shipped default instead of silently unlimited history.
+    const rawHistoryLimit = Number(featureLimits.historyLimit);
+    const historyLimit = isProActive
+      ? Infinity
+      : (Number.isFinite(rawHistoryLimit) && rawHistoryLimit > 0 ? rawHistoryLimit : 10);
+    if (historyLimit !== Infinity) {
+      history = history.slice(0, historyLimit);
     }
 
     clearChildren(historyListContainer);
@@ -2480,7 +2611,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
 
     // Show Pro upgrade prompt if history is limited
-    if (!isProActive && history.length >= 10) {
+    if (!isProActive && history.length >= historyLimit) {
       const upgradePrompt = document.createElement('div');
       upgradePrompt.className = 'history-upgrade-prompt';
       const p = el('p', { text: `⚡ ${t('upgradeUnlockFeature')}` });
@@ -2495,6 +2626,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   function showEmptyState(customMessage) {
     clearChildren(mediaListContainer);
+    // Drop the stale list so "Select all" cannot act on cards that are gone, but keep
+    // the selection itself: a search with no hits (or a transient scan error) must not
+    // silently discard videos the user already ticked. Only Clear clears the selection.
+    lastFilteredItems = [];
+    updateBatchUI();
     emptyState.classList.remove('hidden');
     loadingState.classList.add('hidden');
     if (customMessage) {
@@ -2534,7 +2670,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       tabId: activeTabId
     });
     allMedia = [];
+    lastFilteredItems = [];
+    selectedMediaMap.clear();
+    selectMode = false;
     renderList();
+    updateBatchUI();
     if (activeTabId) {
       chrome.runtime.sendMessage({
         type: 'SET_TAB_BADGE_COUNT',
@@ -2650,7 +2790,65 @@ document.addEventListener('DOMContentLoaded', async () => {
     renderHistory();
   });
 
-  pollInterval = setInterval(checkOngoingDownloads, 120);
+  // ── Adaptive polling ───────────────────────────────────────────────────────
+  // The panel used to message the service worker 8 times a second for as long as it was
+  // open, keeping the MV3 worker alive for nothing. Poll fast only while a job is active,
+  // slowly when idle, and pause while the panel is hidden.
+  let pollTimer = null;
+  let pollInFlight = false;
+
+  function schedulePoll(delay) {
+    if (pollTimer) return;
+    const wait = typeof delay === 'number' ? delay : 0;
+    pollTimer = setTimeout(async () => {
+      pollTimer = null;
+      if (pollInFlight) { schedulePoll(400); return; }
+      if (document.hidden) { schedulePoll(2000); return; }
+      pollInFlight = true;
+      let hasActive = false;
+      try {
+        hasActive = (await checkOngoingDownloads()) === true;
+      } catch (e) {
+        hasActive = false;
+      } finally {
+        pollInFlight = false;
+      }
+      schedulePoll(hasActive ? 200 : 1500);
+    }, wait);
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) schedulePoll(0);
+  });
+
+  window.addEventListener('pagehide', () => {
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = null;
+    if (rateLimitStatusInterval) clearInterval(rateLimitStatusInterval);
+    if (upsellTickInterval) clearInterval(upsellTickInterval);
+    stopCurrentPreview();
+  });
+
+  // ── Modal ergonomics ───────────────────────────────────────────────────────
+  // Escape closes any open overlay, so no modal can trap a keyboard user.
+  function visibleModal() {
+    return ['confirm-stop-modal', 'rate-limit-modal', 'review-prompt-modal', 'sponsor-dl-modal']
+      .map((id) => document.getElementById(id))
+      .find((el) => el && !el.classList.contains('hidden')) || null;
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const modal = visibleModal();
+    // The sponsor modal installs its own Escape handler while it is open.
+    if (!modal || modal.id === 'sponsor-dl-modal') return;
+    e.preventDefault();
+    if (modal.id === 'confirm-stop-modal') closeConfirmModal();
+    else if (modal.id === 'rate-limit-modal') closeRateLimitModal();
+    else if (modal.id === 'review-prompt-modal') closeReviewPromptModal();
+  });
+
+  schedulePoll(0);
 
   if (canLoadMedia) {
     loadMedia();
@@ -2721,9 +2919,16 @@ document.addEventListener('DOMContentLoaded', async () => {
       if (res && res.ok) {
         pagePickerActive = true;
         updateBatchUI();
+      } else {
+        pagePickerActive = false;
+        updateBatchUI();
+        showToast(res && res.error ? res.error : t('errorOccurred'));
       }
     } catch (e) {
+      pagePickerActive = false;
+      updateBatchUI();
       console.warn('[FVD] Could not start page picker:', e && e.message ? e.message : e);
+      showToast(t('errorOccurred'));
     }
   }
 
@@ -2765,7 +2970,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const urlLower = item.url.toLowerCase();
       const isDashOnly = item.format === 'MPD' || urlLower.includes('.mpd');
       const isHls = !isDashOnly && (item.format === 'M3U8' || item.format === 'M3U' || urlLower.includes('.m3u8') || urlLower.includes('.m3u'));
-      const downloadId = (btoa(item.url).replace(/[^a-zA-Z0-9]/g, '').slice(0, 18) || 'vid') + '_' + ts + '_' + idx;
+      const downloadId = makeDownloadId(ts + '_' + idx);
 
       if (batchDirHandle) {
         liveSaveTargets.set(downloadId, { handle: batchDirHandle, kind: 'dir' });
@@ -2826,10 +3031,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     renderList();
     updateBatchUI();
 
-    if (!pollInterval) {
-      pollInterval = setInterval(checkOngoingDownloads, 120);
-    }
-    checkOngoingDownloads();
+    schedulePoll(0);
   }
 
   if (btnToggleSelect) {

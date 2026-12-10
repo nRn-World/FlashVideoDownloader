@@ -1,6 +1,6 @@
 {
   "name": "flash-video-downloader",
-  "version": "3.7.3",
+  "version": "3.8.0",
   "private": true,
   "description": "Browser extension that detects and downloads videos from web pages.",
   "license": "CC-BY-NC-4.0",

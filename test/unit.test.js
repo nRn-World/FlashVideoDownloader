@@ -877,6 +877,10 @@ test('license server - activation requires a server yes', async () => {
 test('background.js - a stream download gets the page Referer through a DNR rule', async () => {
   const rules = [];
   const ctx = loadScript('background.js', {
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
     chrome: {
       declarativeNetRequest: {
         getSessionRules: async () => rules.slice(),
@@ -1052,6 +1056,10 @@ test('background.js - PAGE_FETCH_RESOURCE asks the source tab, not the extension
   let listener = null;
   const sentToTab = [];
   const ctx = loadScript('background.js', {
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
     chrome: {
       runtime: {
         onMessage: { addListener: (fn) => { listener = fn; } },
@@ -1096,6 +1104,10 @@ test('background.js - PAGE_FETCH_RESOURCE without a source tab answers instead o
   let listener = null;
   const sentToTab = [];
   const ctx = loadScript('background.js', {
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
     chrome: {
       runtime: {
         onMessage: { addListener: (fn) => { listener = fn; } },
@@ -1129,4 +1141,65 @@ test('background.js - PAGE_FETCH_RESOURCE without a source tab answers instead o
   assert.equal(reply.ok, false);
   assert.equal(reply.error, 'No page to fetch from');
   assert.equal(sentToTab.length, 0);
+});
+
+test('background.js - chrome.downloads.onCreated polls live percent, bytes, and ETA', async () => {
+  let onCreatedListener = null;
+  const emitted = [];
+  const etaIso = new Date(Date.now() + 300000).toISOString();
+  const ctx = loadScript('background.js', {
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    chrome: {
+      downloads: {
+        download: async () => 42,
+        onCreated: { addListener: (fn) => { onCreatedListener = fn; } },
+        onChanged: { addListener: () => {} },
+        search: async ({ id }) => id === 77 ? [{
+          id: 77,
+          url: 'https://cdn.example.com/match.mp4',
+          bytesReceived: 1073741824,
+          totalBytes: 3221225472,
+          estimatedEndTime: etaIso,
+          paused: false,
+          state: 'in_progress'
+        }] : []
+      },
+      action: {
+        setBadgeText: () => {},
+        setBadgeBackgroundColor: () => {}
+      },
+      runtime: {
+        onMessage: { addListener: () => {} },
+        onInstalled: { addListener: () => {} },
+        sendMessage: async (msg) => { emitted.push(msg); },
+        getURL: (page) => `chrome-extension://fvd-test/${page}`
+      }
+    }
+  });
+
+  assert.equal(typeof onCreatedListener, 'function');
+  vm.runInContext(`activeDownloads.set('dl-live', {
+    id: 'dl-live',
+    url: 'https://cdn.example.com/match.mp4',
+    filename: 'match.mp4',
+    status: 'downloading',
+    percent: 0
+  });`, ctx);
+  ctx.armAttachDownload('https://cdn.example.com/match.mp4', 'match.mp4', 'dl-live', 5000);
+  onCreatedListener({ id: 77, url: 'https://cdn.example.com/match.mp4', bytesReceived: 0, totalBytes: 3221225472 });
+
+  // Wait for immediate poll tick to resolve
+  await new Promise((r) => setTimeout(r, 30));
+  ctx.stopChromeDownloadPoll(77);
+
+  const dl = vm.runInContext(`activeDownloads.get('dl-live')`, ctx);
+  assert.equal(dl.isDirect, true);
+  assert.equal(dl.percent, 33);
+  assert.equal(dl.totalBytes, 1073741824);
+  assert.equal(dl.downloadTotalBytes, 3221225472);
+  assert.ok(dl.etaSec >= 295 && dl.etaSec <= 305, `expected ~300s ETA, got ${dl.etaSec}`);
+  assert.ok(emitted.some((m) => m.type === 'OFFSCREEN_PROGRESS' && m.state && m.state.percent === 33));
 });

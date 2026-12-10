@@ -20,6 +20,9 @@ const tabMedia = new Map();
 const activeDownloads = new Map();
 const cleanupScheduled = new Set();
 const chromeDownloadMap = new Map(); // chrome.downloads id -> extension download id
+const extIdToChromeDl = new Map(); // extension download id -> chrome.downloads id
+const pendingBatchQueue = []; // items waiting for a free slot; mirrored into session storage
+const batchDownloadIds = new Set(); // ids that came from a batch, so they open no success tab
 
 function urlHasExt(urlLower, ext) {
   // Allow trailing slash after extension (common on KVS tube sites: .../720p.mp4/)
@@ -226,7 +229,12 @@ function getComputedMediaCount(tabId) {
   return uniqueUrls.size;
 }
 
-async function persistActiveDownloads() {
+// Progress ticks arrive many times per second, so writing the whole map on every tick
+// serialises everything and lets a stale snapshot win. Writes are coalesced, and every
+// terminal transition flushes immediately so a finished download is never lost.
+let persistActiveTimer = null;
+
+async function writePersistedActiveDownloads() {
   try {
     await chrome.storage.session.set({
       activeDownloads: Array.from(activeDownloads.values())
@@ -234,9 +242,33 @@ async function persistActiveDownloads() {
   } catch (e) { /* session storage unavailable on very old Chrome */ }
 }
 
+function persistActiveDownloads() {
+  if (persistActiveTimer) return;
+  persistActiveTimer = setTimeout(() => {
+    persistActiveTimer = null;
+    writePersistedActiveDownloads();
+  }, 900);
+}
+
+function persistActiveDownloadsNow() {
+  if (persistActiveTimer) {
+    clearTimeout(persistActiveTimer);
+    persistActiveTimer = null;
+  }
+  return writePersistedActiveDownloads();
+}
+
+// The batch queue lives in memory, so it died with the service worker and left every
+// remaining item on "queued" forever. It is mirrored into session storage on each change.
+function persistBatchQueue() {
+  try {
+    chrome.storage.session.set({ pendingBatchQueue: pendingBatchQueue.slice() }).catch(() => {});
+  } catch (e) {}
+}
+
 async function restoreActiveDownloads() {
   try {
-    const data = await chrome.storage.session.get(['activeDownloads']);
+    const data = await chrome.storage.session.get(['activeDownloads', 'pendingBatchQueue']);
     if (!data.activeDownloads || !Array.isArray(data.activeDownloads)) return;
     for (const dl of data.activeDownloads) {
       if (!dl || !dl.id) continue;
@@ -246,8 +278,31 @@ async function restoreActiveDownloads() {
       }
       activeDownloads.set(dl.id, dl);
     }
+    // Queued items have to come back too: nothing else pumps them, so they used to stay
+    // "queued" in the popup for good after the worker was stopped.
+    if (Array.isArray(data.pendingBatchQueue)) {
+      for (const item of data.pendingBatchQueue) {
+        if (!item || !item.downloadId) continue;
+        const tracked = activeDownloads.get(item.downloadId);
+        if (!tracked || tracked.status !== 'queued') continue;
+        if (!pendingBatchQueue.some((q) => q && q.downloadId === item.downloadId)) {
+          pendingBatchQueue.push(item);
+        }
+      }
+    }
     updateBadge();
+    if (pendingBatchQueue.length) pumpBatchQueue();
   } catch (e) {}
+}
+
+let lastBadgedTabId = null;
+
+// A tab-scoped badge outranks the global one, so a per-tab count stays on screen and
+// hides download progress until it is cleared explicitly.
+function clearLastTabBadge() {
+  if (lastBadgedTabId == null) return;
+  try { chrome.action.setBadgeText({ tabId: lastBadgedTabId, text: '' }); } catch (e) {}
+  lastBadgedTabId = null;
 }
 
 function updateBadge(tabId) {
@@ -258,11 +313,13 @@ function updateBadge(tabId) {
     if (dl.status === 'paused') pausedCount++;
   }
   if (activeDlCount > 0) {
+    clearLastTabBadge();
     chrome.action.setBadgeText({ text: '⚡' });
     chrome.action.setBadgeBackgroundColor({ color: '#10b981' });
     return;
   }
   if (pausedCount > 0) {
+    clearLastTabBadge();
     chrome.action.setBadgeText({ text: '⏸' });
     chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
     return;
@@ -275,13 +332,16 @@ function updateBadge(tabId) {
       count = getComputedMediaCount(tabId);
     }
     if (count > 0) {
+      lastBadgedTabId = tabId;
       chrome.action.setBadgeText({ tabId, text: count.toString() });
       chrome.action.setBadgeBackgroundColor({ tabId, color: '#2563eb' });
     } else {
       chrome.action.setBadgeText({ tabId, text: '' });
+      if (lastBadgedTabId === tabId) lastBadgedTabId = null;
     }
   } else {
     chrome.action.setBadgeText({ text: '' });
+    clearLastTabBadge();
   }
 }
 
@@ -323,7 +383,7 @@ function dnrReady() {
 }
 
 async function addDnrRule(rule) {
-  if (!dnrReady()) return null;
+  if (!dnrReady() || !rule) return null;
   const id = rule.id || dnrNextId++;
   try {
     await chrome.declarativeNetRequest.updateSessionRules({
@@ -360,25 +420,31 @@ async function clearStaleDnrRules() {
 // the removal.
 let dnrStartupReady = Promise.resolve();
 
-// One host-scoped rule: force the site's Referer onto the request and turn the response
-// into an attachment. When tabId is given the rule only matches that tab.
+// One host-scoped rule: force the site's Referer onto the request and optionally turn the
+// response into an attachment. When tabId is given the rule only matches that tab.
+//
+// filename === null means "referer only": no Content-Disposition is attached. A rule
+// without tabIds matches every tab, so an attachment header there would turn the site's
+// own playback into a download for as long as the rule lives. The downloads-manager path
+// always saves anyway, so it asks for the referer alone.
 function mediaHeaderRule(host, refOrigin, filename, tabId) {
-  const safe = String(filename || 'video.mp4').replace(/["\r\n]/g, '');
   const condition = {
     requestDomains: [host],
     resourceTypes: ['sub_frame', 'main_frame', 'media', 'object', 'other', 'xmlhttprequest']
   };
   // tabIds is rejected on dynamic rules - session rules only (see addDnrRule).
   if (tabId && tabId > 0) condition.tabIds = [tabId];
-  const action = {
-    type: 'modifyHeaders',
-    responseHeaders: [
+  const action = { type: 'modifyHeaders' };
+  if (filename) {
+    const safe = String(filename).replace(/["\r\n]/g, '');
+    action.responseHeaders = [
       { header: 'content-disposition', operation: 'set', value: 'attachment; filename="' + safe + '"' }
-    ]
-  };
+    ];
+  }
   if (refOrigin) {
     action.requestHeaders = [{ header: 'referer', operation: 'set', value: refOrigin + '/' }];
   }
+  if (!action.requestHeaders && !action.responseHeaders) return null;
   return { priority: 1, action, condition };
 }
 
@@ -502,6 +568,17 @@ function armAttachDownload(url, filename, downloadId, timeoutMs) {
       timer
     });
   });
+}
+
+// Releases a waiter early when the page could not even be asked to navigate: without this
+// the promise stayed pending for the whole timeout.
+function cancelAttachDownload(url) {
+  if (!url) return;
+  const entry = pendingAttachDownloads.get(url);
+  if (!entry) return;
+  if (entry.timer) clearTimeout(entry.timer);
+  pendingAttachDownloads.delete(url);
+  if (entry.resolve) entry.resolve(false);
 }
 
 // === Network Sniffing ===
@@ -670,15 +747,23 @@ async function injectContentScriptAfterAcceptance(tabId) {
   }
 }
 
+const contentScriptInjectedFor = new Map(); // tabId -> url the last injection was made for
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url) {
     tabMedia.set(tabId, new Map());
     tabBadgeCounts.delete(tabId);
+    contentScriptInjectedFor.delete(tabId);
     updateBadge(tabId);
   }
-  if ((changeInfo.status === 'complete' || changeInfo.status === 'loading') && tab && tab.url && /^https?:/i.test(tab.url)) {
+  // A reload keeps the same url, so 'loading' is what marks a new document. Injecting on
+  // 'loading' threw (no document yet) and was repeated on 'complete': two full passes per
+  // navigation in every frame. One pass per document is enough.
+  if (changeInfo.status === 'loading') contentScriptInjectedFor.delete(tabId);
+  if (changeInfo.status === 'complete' && tab && tab.url && /^https?:/i.test(tab.url)) {
     if (typeof fvdIsBlockedUrl === 'function' && fvdIsBlockedUrl(tab.url)) return;
-    // Install MAIN-world hook early so HLS and player sources are captured while the user watches
+    if (contentScriptInjectedFor.get(tabId) === tab.url) return;
+    contentScriptInjectedFor.set(tabId, tab.url);
     injectContentScriptAfterAcceptance(tabId);
   }
 });
@@ -686,6 +771,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabMedia.delete(tabId);
   tabBadgeCounts.delete(tabId);
+  contentScriptInjectedFor.delete(tabId);
+  lastContentInjectionAt.delete(tabId);
 });
 
 // === Offscreen Document Management ===
@@ -895,13 +982,37 @@ async function maybeFlagReviewPrompt(downloadId) {
   }
 }
 
+let successPageShownThisSession = false;
+
+// A finished Free download used to open a foreground tab every single time - five tabs for
+// a five-item batch, each one stealing focus. It now opens once, in the background, and
+// never for a batch item.
+function maybeOpenSuccessPage(extId) {
+  if (batchDownloadIds.has(extId)) return;
+  if (successPageShownThisSession) return;
+  if (typeof isProUser !== 'function') return;
+  successPageShownThisSession = true;
+  isProUser().then(async (status) => {
+    if (!status || status.isPro) return;
+    try {
+      const data = await chrome.storage.session.get(['successPageShown']);
+      if (data && data.successPageShown) return;
+      await chrome.storage.session.set({ successPageShown: true });
+    } catch (e) { /* no session storage: once per worker still beats once per file */ }
+    try {
+      chrome.tabs.create({ url: chrome.runtime.getURL('download-success.html'), active: false });
+    } catch (e) {}
+  }).catch(() => {});
+}
+
 function completeTrackedDownload(extId) {
   const dl = activeDownloads.get(extId);
   if (!dl) return;
+
   dl.status = 'completed';
   dl.percent = 100;
   activeDownloads.set(extId, dl);
-  persistActiveDownloads();
+  persistActiveDownloadsNow();
   emitDownloadProgress(dl);
   maybeFlagReviewPrompt(extId);
 
@@ -915,16 +1026,11 @@ function completeTrackedDownload(extId) {
   ).catch((e) => console.warn('[FVD] history save:', e && e.message ? e.message : e));
   updateBadge();
   scheduleDownloadCleanup(extId);
+  const wasBatchItem = batchDownloadIds.has(extId);
+  batchDownloadIds.delete(extId);
+  releaseStreamRefererRules(extId);
   pumpBatchQueue();
-
-  // If Free user, open the download success partner page in a new tab
-  if (typeof isProUser === 'function') {
-    isProUser().then((status) => {
-      if (!status || !status.isPro) {
-        chrome.tabs.create({ url: chrome.runtime.getURL('download-success.html') });
-      }
-    }).catch(() => {});
-  }
+  if (!wasBatchItem) maybeOpenSuccessPage(extId);
 }
 
 function failTrackedDownload(extId, message) {
@@ -933,10 +1039,14 @@ function failTrackedDownload(extId, message) {
   dl.status = 'error';
   dl.error = message || 'Download failed';
   activeDownloads.set(extId, dl);
-  persistActiveDownloads();
+  persistActiveDownloadsNow();
   emitDownloadProgress(dl);
   updateBadge();
   scheduleDownloadCleanup(extId);
+  batchDownloadIds.delete(extId);
+  // A failed download is not going to use its referer rules again; without this they
+  // stayed registered until the worker restarted.
+  releaseStreamRefererRules(extId);
   pumpBatchQueue();
 }
 
@@ -949,13 +1059,35 @@ function handleChromeDownloadChanged(delta) {
   const dl = activeDownloads.get(extId);
   if (!dl) return;
 
+  // A cancelled or already-failed entry must never be resurrected by the transfer it left
+  // behind: that is exactly what reported a cancelled download as completed.
+  if (dl.status === 'cancelled' || dl.status === 'error') {
+    unlinkChromeDownload(delta.id);
+    return;
+  }
+
   // Chrome often sends bytesReceived and totalBytes in separate onChanged events.
-  // Remember total size so later byte updates can compute percent.
+  // Remember total size so later byte updates can compute real percent.
+  dl.isDirect = true;
   if (delta.totalBytes && typeof delta.totalBytes.current === 'number' && delta.totalBytes.current > 0) {
     dl.downloadTotalBytes = delta.totalBytes.current;
   }
   if (delta.fileSize && typeof delta.fileSize.current === 'number' && delta.fileSize.current > 0) {
     dl.downloadTotalBytes = Math.max(dl.downloadTotalBytes || 0, delta.fileSize.current);
+  }
+  if (delta.paused && typeof delta.paused.current === 'boolean') {
+    dl.status = delta.paused.current ? 'paused' : 'downloading';
+    if (delta.paused.current) dl.etaSec = null;
+    activeDownloads.set(extId, dl);
+    persistActiveDownloads();
+    emitDownloadProgress(dl);
+    updateBadge();
+  }
+  if (delta.estimatedEndTime && delta.estimatedEndTime.current) {
+    const endMs = Date.parse(delta.estimatedEndTime.current);
+    if (Number.isFinite(endMs) && dl.status !== 'paused') {
+      dl.etaSec = Math.max(0, Math.round((endMs - Date.now()) / 1000));
+    }
   }
 
   if (delta.bytesReceived && typeof delta.bytesReceived.current === 'number') {
@@ -964,11 +1096,6 @@ function handleChromeDownloadChanged(delta) {
     const total = dl.downloadTotalBytes || 0;
     if (total > 0) {
       dl.percent = Math.min(99, Math.round((received / total) * 100));
-    } else if (received > 0) {
-      // Unknown Content-Length: show activity instead of staying stuck at 15%
-      // Rough curve from ~15% toward 90% as bytes grow
-      const approx = 15 + Math.min(75, Math.floor(Math.log10(received + 10) * 15));
-      dl.percent = Math.max(dl.percent || 15, Math.min(90, approx));
     }
     activeDownloads.set(extId, dl);
     persistActiveDownloads();
@@ -980,12 +1107,10 @@ function handleChromeDownloadChanged(delta) {
   }
 
   if (delta.state && delta.state.current === 'complete') {
-    stopChromeDownloadPoll(delta.id);
-    chromeDownloadMap.delete(delta.id);
+    unlinkChromeDownload(delta.id);
     completeTrackedDownload(extId);
   } else if (delta.error || (delta.state && delta.state.current === 'interrupted')) {
-    stopChromeDownloadPoll(delta.id);
-    chromeDownloadMap.delete(delta.id);
+    unlinkChromeDownload(delta.id);
     const errText = (delta.error && delta.error.current) || (delta.state && delta.state.current) || 'Download interrupted';
     if (!dl.triedOffscreenFallback && (errText.includes('FORBIDDEN') || errText.includes('FAILED') || errText.includes('UNAUTHORIZED') || errText.includes('BAD_CONTENT') || errText.includes('interrupted'))) {
       dl.triedOffscreenFallback = true;
@@ -1024,13 +1149,24 @@ if (FVD_DL_API && chrome.downloads.onCreated) {
     if (alt) pendingAttachDownloads.delete(alt);
     if (entry.downloadId) {
       chromeDownloadMap.set(item.id, entry.downloadId);
+      extIdToChromeDl.set(entry.downloadId, item.id);
       const dl = activeDownloads.get(entry.downloadId);
       if (dl) {
-        dl.percent = Math.max(dl.percent || 5, 10);
+        dl.isDirect = true;
+        if (item.totalBytes > 0) dl.downloadTotalBytes = item.totalBytes;
+        else if (item.fileSize > 0) dl.downloadTotalBytes = item.fileSize;
+        if (typeof item.bytesReceived === 'number' && item.bytesReceived >= 0) {
+          dl.totalBytes = item.bytesReceived;
+        }
+        dl.percent = (dl.downloadTotalBytes > 0)
+          ? Math.min(99, Math.round(((dl.totalBytes || 0) / dl.downloadTotalBytes) * 100))
+          : 0;
         activeDownloads.set(entry.downloadId, dl);
         persistActiveDownloads();
         emitDownloadProgress(dl);
       }
+      // Poll chrome.downloads so live bytes, percent and ETA match Chrome's real download.
+      startChromeDownloadPoll(item.id, entry.downloadId);
     }
     if (entry.resolve) entry.resolve(true);
   });
@@ -1040,7 +1176,16 @@ if (FVD_DL_API) {
   chrome.downloads.onChanged.addListener(handleChromeDownloadChanged);
 }
 
+// Several callers ask for the content script in the same instant (scan, picker, nav
+// download). page-hook.js has no re-injection guard, so every extra pass nested another
+// copy of its fetch/XHR wrappers. A short window collapses those calls into one.
+const lastContentInjectionAt = new Map(); // tabId -> timestamp
+
 async function ensureContentScript(tabId) {
+  if (tabId == null) return;
+  const now = Date.now();
+  if (now - (lastContentInjectionAt.get(tabId) || 0) < 1200) return;
+  lastContentInjectionAt.set(tabId, now);
   try {
     await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
@@ -1130,6 +1275,34 @@ function stopChromeDownloadPoll(chromeDlId) {
   }
 }
 
+function computeChromeEtaSeconds(item, dl, now) {
+  if (item && item.estimatedEndTime) {
+    const endMs = Date.parse(item.estimatedEndTime);
+    if (Number.isFinite(endMs)) {
+      return Math.max(0, Math.round((endMs - now) / 1000));
+    }
+  }
+  const total = dl.downloadTotalBytes || 0;
+  const received = dl.totalBytes || 0;
+  if (total <= 0 || received <= 0 || received >= total) return null;
+
+  if (!Array.isArray(dl._speedSamples)) dl._speedSamples = [];
+  const samples = dl._speedSamples;
+  const last = samples[samples.length - 1];
+  if (!last || received > last.b) {
+    samples.push({ t: now, b: received });
+  }
+  while (samples.length > 1 && now - samples[0].t > 6000) {
+    samples.shift();
+  }
+  if (samples.length < 2) return null;
+  const dtSec = (samples[samples.length - 1].t - samples[0].t) / 1000;
+  const dBytes = samples[samples.length - 1].b - samples[0].b;
+  if (dtSec < 0.5 || dBytes <= 0) return null;
+  const rate = dBytes / dtSec;
+  return Math.max(0, Math.round((total - received) / rate));
+}
+
 function startChromeDownloadPoll(chromeDlId, extId, opts) {
   if (!FVD_DL_API) return;
   stopChromeDownloadPoll(chromeDlId);
@@ -1161,40 +1334,63 @@ function startChromeDownloadPoll(chromeDlId, extId, opts) {
         return;
       }
 
+      if (item.state === 'complete') {
+        unlinkChromeDownload(chromeDlId);
+        completeTrackedDownload(extId);
+        return;
+      }
+      if (item.state === 'interrupted') {
+        stopChromeDownloadPoll(chromeDlId);
+        return;
+      }
+
+      dl.isDirect = true;
+      const prevStatus = dl.status;
+      if (item.paused === true && dl.status === 'downloading') {
+        dl.status = 'paused';
+      } else if (item.paused === false && dl.status === 'paused') {
+        dl.status = 'downloading';
+      }
+
+      const prevTotal = dl.downloadTotalBytes || 0;
       if (item.totalBytes > 0) dl.downloadTotalBytes = item.totalBytes;
       else if (item.fileSize > 0) dl.downloadTotalBytes = item.fileSize;
 
       const received = item.bytesReceived || 0;
-      if (received > 0) dl.totalBytes = received;
+      dl.totalBytes = received;
 
       const total = dl.downloadTotalBytes || 0;
-      let pct = dl.percent || 15;
+      let pct = 0;
       if (total > 0 && received >= 0) {
         pct = Math.min(99, Math.round((received / total) * 100));
-      } else if (received > 0) {
-        const approx = 15 + Math.min(75, Math.floor(Math.log10(received + 10) * 15));
-        pct = Math.max(pct, Math.min(90, approx));
       }
 
-      if (pct !== dl.percent || received !== (dl._lastPolledBytes || 0)) {
+      const nextEta = dl.status === 'paused' ? null : computeChromeEtaSeconds(item, dl, Date.now());
+      const changed = pct !== dl.percent ||
+        received !== (dl._lastPolledBytes ?? -1) ||
+        total !== prevTotal ||
+        nextEta !== (dl.etaSec ?? null) ||
+        dl.status !== prevStatus;
+
+      if (changed) {
         dl.percent = pct;
+        dl.etaSec = nextEta;
         dl._lastPolledBytes = received;
         activeDownloads.set(extId, dl);
         emitDownloadProgress(dl);
         if (dl.status === 'downloading') {
-          chrome.action.setBadgeText({ text: `${dl.percent}%` });
+          chrome.action.setBadgeText({ text: total > 0 ? `${dl.percent}%` : '⬇' });
           chrome.action.setBadgeBackgroundColor({ color: '#3b82f6' });
+        } else if (dl.status === 'paused') {
+          chrome.action.setBadgeText({ text: '⏸' });
+          chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
         }
-      }
-
-      if (item.state === 'complete' || item.state === 'interrupted') {
-        stopChromeDownloadPoll(chromeDlId);
       }
     } catch (e) {
       // ignore transient poll errors
     }
   };
-  chromeDownloadPollers.set(chromeDlId, setInterval(tick, 400));
+  chromeDownloadPollers.set(chromeDlId, setInterval(tick, 500));
   tick();
 }
 
@@ -1288,10 +1484,17 @@ function notifyRateLimit(minutesRemaining) {
   }).catch(() => {});
 }
 
-function notifyConcurrentLimit() {
+async function notifyConcurrentLimit() {
+  // The number comes from license.js instead of a literal, so the message can never
+  // promise a different limit from the one the gate actually enforces.
+  let maxConcurrentDownloads = 2;
+  try {
+    const limits = await getFeatureLimits();
+    if (limits && Number(limits.concurrentDownloads) > 0) maxConcurrentDownloads = Number(limits.concurrentDownloads);
+  } catch (e) {}
   chrome.runtime.sendMessage({
     type: 'DOWNLOAD_LIMIT_REACHED',
-    message: 'Up to 2 videos download at the same time for maximum speed. Additional videos wait automatically in the background queue.',
+    message: 'Up to ' + maxConcurrentDownloads + ' videos download at the same time for maximum speed. Additional videos wait automatically in the background queue.',
     requiresUpgrade: false
   }).catch(() => {});
 }
@@ -1317,7 +1520,7 @@ async function gateDownloadStart() {
     }
 
     if (!(await canStartNewDownload())) {
-      notifyConcurrentLimit();
+      await notifyConcurrentLimit();
       return { ok: false, status: 'concurrent_limit' };
     }
 
@@ -1374,12 +1577,16 @@ async function startHlsDownload(downloadId, playlistUrl, filename, pageReferer, 
         tabId: tabId != null ? tabId : null
       });
     } catch (e) {
-      // Fallback to direct download if offscreen not available
-      console.warn('[FVD] HLS offscreen failed, fallback:', e && e.message);
-      activeDownloads.set(downloadId, { ...activeDownloads.get(downloadId), status: 'error', error: 'Download engine not available. Update your browser and try again.' });
-      updateBadge();
+      // The entry is already failed: reporting success here left the popup at 0 % forever.
+      console.warn('[FVD] HLS engine unavailable:', e && e.message);
+      failTrackedDownload(downloadId, 'Download engine not available. Update your browser and try again.');
+      return { ok: false, status: 'error' };
     }
-  } catch (e) { console.error('[FVD] startHlsDownload', e); }
+  } catch (e) {
+    console.error('[FVD] startHlsDownload', e);
+    failTrackedDownload(downloadId, (e && e.message) || 'Could not start the download');
+    return { ok: false, status: 'error' };
+  }
   return { ok: true, status: 'started' };
 }
 
@@ -1409,15 +1616,15 @@ async function startDashDownload(downloadId, mpdUrl, filename, pageReferer) {
         pageReferer: pageReferer || null
       });
     } catch (e) {
-      console.warn('[FVD] DASH offscreen failed:', e && e.message);
-      activeDownloads.set(downloadId, {
-        ...activeDownloads.get(downloadId),
-        status: 'error',
-        error: 'Download engine not available. Update your browser and try again.'
-      });
-      updateBadge();
+      console.warn('[FVD] DASH engine unavailable:', e && e.message);
+      failTrackedDownload(downloadId, 'Download engine not available. Update your browser and try again.');
+      return { ok: false, status: 'error' };
     }
-  } catch (e) { console.error('[FVD] startDashDownload', e); }
+  } catch (e) {
+    console.error('[FVD] startDashDownload', e);
+    failTrackedDownload(downloadId, (e && e.message) || 'Could not start the download');
+    return { ok: false, status: 'error' };
+  }
   return { ok: true, status: 'started' };
 }
 
@@ -1550,11 +1757,22 @@ async function startPageNavDownload(downloadId, tabId, fileUrl, filename, pageRe
   const ruleId = await addDnrRule(mediaHeaderRule(host, '', filename, tabId));
   if (!ruleId) return false;
 
-  const waiter = armAttachDownload(fileUrl, filename, downloadId, 12000);
+  // A short wait: triggerNavDownload resolves as soon as the frame's src is set, so a
+  // navigation that produces no download used to stall the whole start for 12 s before
+  // the native path was even tried.
+  const waiter = armAttachDownload(fileUrl, filename, downloadId, 2500);
   const sent = await triggerNavDownload(tabId, fileUrl);
+  if (!sent) cancelAttachDownload(fileUrl);
   const created = !!(sent && await waiter);
 
   if (!created) {
+    // The attach match can miss (URL normalised by the download manager, entry expired, a
+    // start slower than the wait). If the browser is already fetching the file, adopt that
+    // transfer instead of starting a second one and stripping the rule from a live download.
+    if (await adoptExistingDownload(downloadId, [fileUrl])) {
+      setTimeout(() => removeDnrRule(ruleId), 60000);
+      return true;
+    }
     await removeDnrRule(ruleId);
     console.warn('[FVD] page-navigation download did not start (nav sent=' + sent + '):', fileUrl);
     return false;
@@ -1579,8 +1797,10 @@ async function startNativeDnrDownload(downloadId, fileUrl, filename, pageReferer
     if (pageReferer && /^https?:\/\//i.test(pageReferer)) refOrigin = new URL(pageReferer).origin;
   } catch (e) { refOrigin = ''; }
 
-  // No tabId: download-manager requests do not originate from a tab.
-  const ruleId = await addDnrRule(mediaHeaderRule(host, refOrigin, filename, 0));
+  // No tabId: download-manager requests do not originate from a tab, so this rule is
+  // host-wide. It therefore carries the referer only - an attachment header without a tab
+  // scope would turn the site's own playback into a download while the rule lives.
+  const ruleId = refOrigin ? await addDnrRule(mediaHeaderRule(host, refOrigin, null, 0)) : null;
 
   let chromeDlId;
   try {
@@ -1591,9 +1811,11 @@ async function startNativeDnrDownload(downloadId, fileUrl, filename, pageReferer
   }
 
   chromeDownloadMap.set(chromeDlId, downloadId);
+  extIdToChromeDl.set(downloadId, chromeDlId);
   const dl = activeDownloads.get(downloadId);
   if (dl) {
-    dl.percent = Math.max(dl.percent || 5, 15);
+    dl.isDirect = true;
+    dl.percent = dl.percent || 0;
     activeDownloads.set(downloadId, dl);
     persistActiveDownloads();
     emitDownloadProgress(dl);
@@ -1601,6 +1823,39 @@ async function startNativeDnrDownload(downloadId, fileUrl, filename, pageReferer
   startChromeDownloadPoll(chromeDlId, downloadId, { discardIfHtml: true });
   if (ruleId) setTimeout(() => removeDnrRule(ruleId), 60000);
   return true;
+}
+
+// Keeps the two maps in step and stops a poller in one place.
+function unlinkChromeDownload(chromeDlId) {
+  const extId = chromeDownloadMap.get(chromeDlId);
+  chromeDownloadMap.delete(chromeDlId);
+  if (extId && extIdToChromeDl.get(extId) === chromeDlId) extIdToChromeDl.delete(extId);
+  stopChromeDownloadPoll(chromeDlId);
+}
+
+// Adopts a transfer the browser already started for this URL, so a missed attach match
+// does not end in a second download of the same file.
+async function adoptExistingDownload(downloadId, urls) {
+  if (!FVD_DL_API || !chrome.downloads || typeof chrome.downloads.search !== 'function') return false;
+  const wanted = (urls || []).filter(Boolean);
+  if (!wanted.length) return false;
+  try {
+    const items = await chrome.downloads.search({ state: 'in_progress' });
+    const match = (items || []).find((it) => it && it.id != null && !chromeDownloadMap.has(it.id) &&
+      (wanted.indexOf(it.url) !== -1 || wanted.indexOf(it.finalUrl) !== -1));
+    if (!match) return false;
+    chromeDownloadMap.set(match.id, downloadId);
+    extIdToChromeDl.set(downloadId, match.id);
+    const adoptedDl = activeDownloads.get(downloadId);
+    if (adoptedDl) {
+      adoptedDl.isDirect = true;
+      activeDownloads.set(downloadId, adoptedDl);
+    }
+    startChromeDownloadPoll(match.id, downloadId, { discardIfHtml: true });
+    return true;
+  } catch (e) {
+    return false;
+  }
 }
 
 // Cancel a download we started and remove the file if it already landed on disk.
@@ -1613,14 +1868,19 @@ async function discardChromeDownload(chromeDlId) {
   try { await chrome.downloads.erase({ id: chromeDlId }); } catch (e) {}
 }
 
-async function startGenericDownload(downloadId, fileUrl, filename, pageReferer, tabId) {
+async function startGenericDownload(downloadId, fileUrl, filename, pageReferer, tabId, opts) {
   if (fileUrl && fileUrl.startsWith('blob:')) {
     console.warn('[FVD] blob: URL must use START_BLOB_DOWNLOAD');
     return { ok: false, status: 'error' };
   }
 
-  const gate = await gateDownloadStart();
-  if (!gate.ok) return gate;
+  // The chunked-to-generic fallback already consumed this start's slot, so it must not run
+  // the gate again: a second gate burns another Free download and, with this entry counted
+  // as active, always answers concurrent_limit while leaving a phantom record behind.
+  if (!(opts && opts.skipGate)) {
+    const gate = await gateDownloadStart();
+    if (!gate.ok) return gate;
+  }
 
   const dlState = {
     id: downloadId, url: fileUrl, filename: filename,
@@ -1729,7 +1989,14 @@ async function startChunkedDownload(downloadId, fileUrl, filename, pageReferer, 
     });
   } catch (err) {
     console.warn('[FVD] Chunked offscreen failed, falling back to generic:', err && err.message);
-    return startGenericDownload(downloadId, fileUrl, filename, pageReferer, tabId);
+    const fallback = await startGenericDownload(downloadId, fileUrl, filename, pageReferer, tabId, { skipGate: true });
+    if (!fallback || fallback.ok !== true) {
+      const cur = activeDownloads.get(downloadId);
+      if (cur && cur.status === 'downloading') {
+        failTrackedDownload(downloadId, 'Could not start the download');
+      }
+    }
+    return fallback || { ok: false, status: 'error' };
   }
 
   return { ok: true, status: 'started' };
@@ -1739,7 +2006,6 @@ async function startChunkedDownload(downloadId, fileUrl, filename, pageReferer, 
 // Lets the user pick multiple videos and download all of them in the background:
 // up to maxConcurrent run in parallel while the rest stay queued and start automatically
 // as each download finishes, fails, or is cancelled.
-const pendingBatchQueue = [];
 let pumpingBatchQueue = false;
 
 async function resolvePageUrlInBackgroundTab(pageUrl) {
@@ -1872,6 +2138,7 @@ async function pumpBatchQueue() {
     while (pendingBatchQueue.length > 0) {
       if (!(await canStartNewDownload())) break;
       const next = pendingBatchQueue.shift();
+      persistBatchQueue();
       if (!next || !next.downloadId) continue;
       const tracked = activeDownloads.get(next.downloadId);
       if (tracked && tracked.status === 'cancelled') continue;
@@ -1890,18 +2157,30 @@ async function pumpBatchQueue() {
           const rest = pendingBatchQueue.shift();
           if (rest && rest.downloadId) activeDownloads.delete(rest.downloadId);
         }
-        persistActiveDownloads();
+        persistActiveDownloadsNow();
+        persistBatchQueue();
         updateBadge();
         break;
+      }
+      if (res && res.status === 'error') {
+        // dispatchBatchItem usually fails the entry itself; this catches the paths that do
+        // not, so a queued record can never sit in the list forever.
+        const cur = activeDownloads.get(next.downloadId);
+        if (cur && cur.status === 'queued') {
+          failTrackedDownload(next.downloadId, 'Could not start this download. Please try again.');
+        }
+        continue;
       }
       if (res && res.status === 'concurrent_limit') {
         // Put back at the front and wait for an active slot to free up
         pendingBatchQueue.unshift(next);
+        persistBatchQueue();
         break;
       }
     }
   } finally {
     pumpingBatchQueue = false;
+    persistBatchQueue();
   }
 }
 
@@ -1994,7 +2273,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           discoveredAt: Date.now()
         });
       });
-      tabBadgeCounts.set(tabId, message.items.length);
+      // Every frame posts its own FOUND_DOM_MEDIA, so a raw message.items.length would
+      // reset the badge to the last frame's count. getComputedMediaCount() owns it.
       updateBadge(tabId);
     }
     sendResponse({ status: 'ok' });
@@ -2141,6 +2421,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           return;
         }
         for (const it of validItems) {
+          batchDownloadIds.add(it.downloadId);
           if (!activeDownloads.has(it.downloadId)) {
             activeDownloads.set(it.downloadId, {
               id: it.downloadId,
@@ -2161,7 +2442,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           }
           pendingBatchQueue.push(it);
         }
-        persistActiveDownloads();
+        persistActiveDownloadsNow();
+        persistBatchQueue();
         updateBadge();
         pumpBatchQueue();
         sendResponse({ ok: true, status: 'started', count: validItems.length });
@@ -2209,8 +2491,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ status: 'ok' });
         return;
       }
+      const incoming = message.state;
+      const currentState = activeDownloads.get(incoming.id);
+      const terminalState = incoming.status === 'completed' || incoming.status === 'error';
+      // Late progress from an engine run that was cancelled (or whose entry was removed)
+      // must not put the download back in the list.
+      if (!terminalState && (!currentState || currentState.status === 'cancelled')) {
+        sendResponse({ status: 'ok' });
+        return;
+      }
+      if (terminalState && !currentState) {
+        sendResponse({ status: 'ok' });
+        return;
+      }
       activeDownloads.set(message.state.id, message.state);
-      persistActiveDownloads();
+      if (terminalState) persistActiveDownloadsNow(); else persistActiveDownloads();
 
       // Auto-remove completed/error entries after 45s so the banner doesn't grow forever
       if (message.state.status === 'completed' || message.state.status === 'error') {
@@ -2281,6 +2576,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         activeDownloads.set(message.downloadId, dl);
         persistActiveDownloads();
         await setDownloadControlFlag(message.downloadId, 'paused');
+        // A transfer handed to chrome.downloads has no task in the engine, so the message
+        // below reached nobody and Pause looked broken.
+        const pausedChromeId = extIdToChromeDl.get(message.downloadId);
+        if (pausedChromeId != null && FVD_DL_API && chrome.downloads && chrome.downloads.pause) {
+          try { await chrome.downloads.pause(pausedChromeId); } catch (e) {}
+        }
         chrome.action.setBadgeText({ text: '⏸' });
         chrome.action.setBadgeBackgroundColor({ color: '#f59e0b' });
         await forwardToOffscreen('PAUSE_OFFSCREEN_DOWNLOAD', message.downloadId);
@@ -2297,6 +2598,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         activeDownloads.set(message.downloadId, dl);
         persistActiveDownloads();
         await setDownloadControlFlag(message.downloadId, 'downloading');
+        const resumedChromeId = extIdToChromeDl.get(message.downloadId);
+        if (resumedChromeId != null && FVD_DL_API && chrome.downloads && chrome.downloads.resume) {
+          try { await chrome.downloads.resume(resumedChromeId); } catch (e) {}
+        }
         chrome.action.setBadgeText({ text: `${dl.percent || 0}%` });
         chrome.action.setBadgeBackgroundColor({ color: '#3b82f6' });
         await forwardToOffscreen('RESUME_OFFSCREEN_DOWNLOAD', message.downloadId);
@@ -2313,11 +2618,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (dl) {
         dl.status = 'cancelled';
         activeDownloads.set(message.downloadId, dl);
-        persistActiveDownloads();
+        await persistActiveDownloadsNow();
         await setDownloadControlFlag(message.downloadId, 'cancelled');
         updateBadge();
+        releaseStreamRefererRules(message.downloadId);
+        // A browser-managed transfer (page navigation or downloads API) is unknown to the
+        // engine, so the offscreen cancel below reached nobody and the file still landed.
+        const chromeDlId = extIdToChromeDl.get(message.downloadId);
+        if (chromeDlId != null) {
+          unlinkChromeDownload(chromeDlId);
+          if (FVD_DL_API && chrome.downloads) await discardChromeDownload(chromeDlId);
+        }
         await forwardToOffscreen('CANCEL_OFFSCREEN_DOWNLOAD', message.downloadId);
       }
+      persistBatchQueue();
       pumpBatchQueue();
       sendResponse({ status: 'cancelled' });
     })();
@@ -2326,8 +2640,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   else if (message.type === 'REMOVE_DOWNLOAD_ENTRY') {
     const qIdx = pendingBatchQueue.findIndex((it) => it && it.downloadId === message.downloadId);
     if (qIdx !== -1) pendingBatchQueue.splice(qIdx, 1);
+    const removedChromeId = extIdToChromeDl.get(message.downloadId);
+    if (removedChromeId != null) unlinkChromeDownload(removedChromeId);
     activeDownloads.delete(message.downloadId);
-    persistActiveDownloads();
+    batchDownloadIds.delete(message.downloadId);
+    releaseStreamRefererRules(message.downloadId);
+    persistActiveDownloadsNow();
+    persistBatchQueue();
     updateBadge();
     pumpBatchQueue();
     sendResponse({ status: 'removed' });

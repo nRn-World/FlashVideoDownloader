@@ -5,12 +5,23 @@
   if (globalThis.__FVD_PAGE_HOOK__) return;
   globalThis.__FVD_PAGE_HOOK__ = true;
 
+  // HLS/DASH fragments are not media a user downloads: a single film fetches thousands of
+  // them, and the worker filters them out when it counts. Reporting them only produced
+  // junk rows in the popup that did not match the badge.
+  function isSegmentUrl(u) {
+    if (!u || typeof u !== 'string') return true;
+    if (/\.(ts|m4s|fmp4|cmfv|cmfa|vtt|srt)(?:[?#/]|$)/i.test(u)) return true;
+    if (/\/(segment|segments|chunk|chunks|frag|fragment)(\/|[-_]|\d)/i.test(u)) return true;
+    return false;
+  }
+
   function looksLikeMediaUrl(url) {
     if (!url || typeof url !== 'string') return false;
     if (url.startsWith('blob:') || url.startsWith('data:') || url.startsWith('javascript:')) return false;
     const u = url.toLowerCase();
+    if (isSegmentUrl(u)) return false;
     if (/\.(m3u8|m3u|mpd)(?:\?|#|$|\/)/i.test(u)) return true;
-    if (/\.(mp4|m4v|webm|mov|mkv|avi|flv|f4v|ogv|3gp|3g2|wmv|asf|vob|mts|m2ts|mpg|mpeg|ts)(?:\?|#|$|\/)/i.test(u)) {
+    if (/\.(mp4|m4v|webm|mov|mkv|avi|flv|f4v|ogv|3gp|3g2|wmv|asf|vob|mts|m2ts|mpg|mpeg)(?:\?|#|$|\/)/i.test(u)) {
       if (!/\/(thumbnails?|sprite|tr_\d+p|avatar|favicon|poster)(?:[\/_\-.?&=]|$)/i.test(u)) {
         return true;
       }
@@ -20,8 +31,16 @@
     return false;
   }
 
+  // Players poll the same manifest URL over and over; each call used to become its own
+  // postMessage + chrome message. One report per URL and page is enough.
+  const reportedUrls = new Set();
+
   function report(url, meta) {
     if (!looksLikeMediaUrl(url) && !(meta && (meta.rawCipher || meta.sniffed))) return;
+    const key = String(url);
+    if (reportedUrls.has(key)) return;
+    if (reportedUrls.size > 800) reportedUrls.clear();
+    reportedUrls.add(key);
     try {
       globalThis.postMessage({
         source: 'FVD_PAGE_HOOK',
@@ -295,7 +314,7 @@
       const headers = res.headers;
       const ct = String((headers && headers.get('content-type')) || '').toLowerCase();
       const len = Number((headers && headers.get('content-length')) || 0);
-      if (len > 400000) return;
+      if (len > 64000) return;
       if (ct && !/text\/plain|x-mpegurl|apple\.mpegurl|octet-stream/i.test(ct)) return;
       res.clone().text().then((body) => {
         if (isPlaylistBody(body)) report(url, { kind: 'hls', quality: 'HLS', sniffed: true });
@@ -337,15 +356,20 @@
     const origSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.send = function (...args) {
       try {
-        this.addEventListener('load', () => {
-          try {
-            if (this.responseType && this.responseType !== 'text') return;
-            const text = this.responseText;
-            if (isPlaylistBody(text) && this.responseURL) {
-              report(this.responseURL, { kind: 'hls', quality: 'HLS', sniffed: true });
-            }
-          } catch (e) {}
-        });
+        // Players and pollers reuse one XHR for many send() calls; adding a listener per
+        // call retained a closure per request forever.
+        if (!this.__fvdLoadHooked) {
+          this.__fvdLoadHooked = true;
+          this.addEventListener('load', () => {
+            try {
+              if (this.responseType && this.responseType !== 'text') return;
+              const text = this.responseText;
+              if (isPlaylistBody(text) && this.responseURL) {
+                report(this.responseURL, { kind: 'hls', quality: 'HLS', sniffed: true });
+              }
+            } catch (e) {}
+          });
+        }
       } catch (e) {}
       return origSend.apply(this, args);
     };

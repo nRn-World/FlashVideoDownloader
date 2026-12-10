@@ -56,6 +56,17 @@
     return false;
   }
 
+  // HLS/DASH segments are not things a user downloads: one film fetches thousands of
+  // them, so listing them buried the one playlist that matters. Mirrors
+  // isStreamingSegmentUrl() in background.js, otherwise the badge (which filters them)
+  // and the popup list disagree.
+  function isStreamingSegmentUrl(url) {
+    const u = (url || '').toLowerCase();
+    if (/\.(ts|m4s|fmp4|cmfv|cmfa|vtt|srt)(?:[?#/]|$)/i.test(u)) return true;
+    if (/\/(segment|segments|chunk|chunks|frag|fragment)(\/|[-_]|\d)/i.test(u)) return true;
+    return false;
+  }
+
   // Alla filändelser vi känner igen – samma lista som background.js MEDIA_EXTENSIONS.
   // Används för att hitta länkar/URL:er till riktiga mediafiler oavsett container.
   const MEDIA_URL_EXTENSIONS = [
@@ -105,6 +116,11 @@
   // Länkar som pekar direkt på en videofil, t.ex.
   // <a href="/mp4/klipp-1080p.mp4" download>. Dessa syns aldrig i nätverkssniffningen
   // förrän användaren klickar, så de måste läsas direkt från DOM.
+  // A download attribute does not make a file a video: archives, documents and
+  // installers are linked with it too and used to be listed as downloadable media.
+  const NON_MEDIA_LINK_RE = /\.(zip|rar|7z|gz|tgz|tar|pdf|docx?|xlsx?|pptx?|apk|exe|msi|dmg|iso|txt|csv|json|xml|html?)(?:[?#]|$)/i;
+  const MEDIA_LINK_HINT_RE = /(video|film|movie|clip|audio|sound|music|podcast|stream)/i;
+
   function collectMediaLinks(addUrl) {
     const anchors = document.querySelectorAll('a[href], a[download]');
     for (const a of anchors) {
@@ -118,9 +134,14 @@
         continue;
       }
       if (!/^(https?:|blob:)/i.test(href)) continue;
+      if (NON_MEDIA_LINK_RE.test(href.split(/[?#]/)[0])) continue;
       const hasDownloadAttr = a.hasAttribute('download');
-      if (!hasDownloadAttr && !hasMediaExtension(href)) continue;
       const label = (a.getAttribute('download') || a.getAttribute('title') || a.getAttribute('aria-label') || a.textContent || '').trim();
+      if (!hasMediaExtension(href)) {
+        // Without a media extension the link only counts when it is a download link
+        // whose own label says it is audio or video.
+        if (!hasDownloadAttr || !MEDIA_LINK_HINT_RE.test(label)) continue;
+      }
       addUrl(href, /\.[a-z0-9]{2,5}$/i.test(label) ? label : '', 0, { fromLink: true });
     }
   }
@@ -326,11 +347,44 @@
     return url;
   }
 
+  // The hook reports every media request it sees. Keeping every URL forever (segments,
+  // ad noise, iframe requests) grew the map without bound and re-sent all of it on each
+  // scan, so the map is capped and new URLs leave in one batched message.
+  const HOOKED_MEDIA_LIMIT = 250;
+  function trimHookedMedia() {
+    while (hookedMediaUrls.size > HOOKED_MEDIA_LIMIT) {
+      const oldest = hookedMediaUrls.keys().next().value;
+      if (oldest == null) break;
+      hookedMediaUrls.delete(oldest);
+    }
+  }
+
+  const hookedPendingItems = new Map();
+  let hookedFlushTimer = null;
+  function queueHookedItem(item) {
+    if (!item || !item.url) return;
+    hookedPendingItems.set(item.url, item);
+    if (hookedFlushTimer) return;
+    hookedFlushTimer = setTimeout(() => {
+      hookedFlushTimer = null;
+      const items = Array.from(hookedPendingItems.values());
+      hookedPendingItems.clear();
+      if (!items.length) return;
+      try {
+        if (!chrome.runtime || !chrome.runtime.id) return;
+        const pending = chrome.runtime.sendMessage({ type: 'FOUND_DOM_MEDIA', items });
+        if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+      } catch (e) {}
+    }, 250);
+  }
+
   function rememberHookedUrl(rawUrl, meta) {
     const url = resolveMaybeCipherUrl(rawUrl, meta);
     if (!url || !/^https?:\/\//i.test(url)) return null;
     if (typeof fvdIsBlockedUrl === 'function' && fvdIsBlockedUrl(url)) return null;
     if (isFakeOrTrailerMediaUrl(url)) return null;
+    // Never list a stream fragment, whatever reported it.
+    if (isStreamingSegmentUrl(url)) return null;
     const quality = (meta && meta.quality) ? qualityLabelFrom(meta.quality) : '';
     const isHls = /\.m3u8(?:\?|#|$|\/)/i.test(url) || (meta && meta.kind === 'hls');
     hookedMediaUrls.set(url, {
@@ -338,19 +392,15 @@
       quality: quality || (isHls ? 'HLS' : ''),
       format: isHls ? 'M3U8' : undefined
     });
-    try {
-      const pageTitle = (document.title || 'video').trim() || 'video';
-      chrome.runtime.sendMessage({
-        type: 'FOUND_DOM_MEDIA',
-        items: [{
-          url,
-          filename: `${pageTitle}${quality ? '_' + quality : (isHls ? '_hls' : '')}.mp4`,
-          format: isHls ? 'M3U8' : 'MP4',
-          fromPlaylist: true,
-          quality: quality || (isHls ? 'HLS' : '')
-        }]
-      });
-    } catch (e) {}
+    trimHookedMedia();
+    const pageTitle = (document.title || 'video').trim() || 'video';
+    queueHookedItem({
+      url,
+      filename: `${pageTitle}${quality ? '_' + quality : (isHls ? '_hls' : '')}.mp4`,
+      format: isHls ? 'M3U8' : 'MP4',
+      fromPlaylist: true,
+      quality: quality || (isHls ? 'HLS' : '')
+    });
     return url;
   }
 
@@ -392,6 +442,8 @@
       if (!url || !/^https?:\/\//i.test(url)) continue;
       addUrl(url, `${pageTitle}.mp4`, 0, { fromPlaylist: true, quality: /\.m3u8/i.test(url) ? 'HLS' : '' });
     }
+
+    trimHookedMedia();
   }
 
   // JWPlayer / tube CMS pages often expose progressive MP4 URLs in window.playlist
@@ -609,6 +661,25 @@
     }
   }
 
+  // Inline <script> bodies are re-read by three collectors on every scan. On an
+  // infinite-scroll page that is megabytes of string work per second, so those
+  // collectors are skipped until the set of inline scripts actually changes.
+  let lastInlineScriptSignature = '';
+  function inlineScriptsChanged() {
+    const scripts = document.querySelectorAll('script:not([src])');
+    let total = 0;
+    let tail = '';
+    for (const script of scripts) {
+      const text = script.textContent || '';
+      total += text.length;
+      tail = text.slice(-48);
+    }
+    const signature = `${scripts.length}:${total}:${tail}`;
+    if (signature === lastInlineScriptSignature) return false;
+    lastInlineScriptSignature = signature;
+    return true;
+  }
+
   function scanDOM(mainWorldData) {
     if (!chrome.runtime || !chrome.runtime.id) {
       return { items: [], visibleVideoCount: 0, visibleUrls: [] };
@@ -633,6 +704,9 @@
 
       if (typeof fvdIsBlockedUrl === 'function' && fvdIsBlockedUrl(cleanUrl)) return;
       if (!isBlob && isFakeOrTrailerMediaUrl(cleanUrl)) return;
+      // Fragments collected from playlists/scripts are noise; a media element that
+      // points straight at a .ts file is a real (downloadable) file and is kept.
+      if (!isBlob && !(meta && meta.fromElement) && isStreamingSegmentUrl(cleanUrl)) return;
 
       const allowHttp = cleanUrl.startsWith('http');
       const allowBlob = isBlob;
@@ -681,9 +755,15 @@
           filename = filename.replace(/\.[a-z0-9]+$/i, '') + '.mp4';
           if (!filename.includes('.')) filename += '.mp4';
         }
+        // A stray '%' in a path ("/100% off.mp4") used to throw here and abort every
+        // remaining candidate in the collector that produced it.
+        let safeFilename = filename;
+        try {
+          safeFilename = decodeURIComponent(filename);
+        } catch (e) {}
         const item = {
           url: cleanUrl,
-          filename: decodeURIComponent(filename),
+          filename: safeFilename,
           format: ext,
           duration: formatTimeText(durationSec)
         };
@@ -696,13 +776,21 @@
       }
     }
 
-    try {
-      collectEmbeddedPlaylistSources(addUrl);
-    } catch (err) {}
+    // The three collectors below re-read inline <script> bodies; the fingerprint keeps
+    // them from doing that on every mutation-driven scan. Their order relative to the
+    // element collectors is kept, because addUrl() de-duplicates by URL and the first
+    // flag set on an item decides its rank.
+    const inlineScriptsAreNew = inlineScriptsChanged();
 
-    try {
-      collectXplayerSources(addUrl);
-    } catch (err) {}
+    if (inlineScriptsAreNew) {
+      try {
+        collectEmbeddedPlaylistSources(addUrl);
+      } catch (err) {}
+
+      try {
+        collectXplayerSources(addUrl);
+      } catch (err) {}
+    }
 
     try {
       collectJsonLdVideoSources(addUrl);
@@ -720,9 +808,11 @@
       collectDataAttributeSources(addUrl);
     } catch (err) {}
 
-    try {
-      collectScriptRegexSources(addUrl);
-    } catch (err) {}
+    if (inlineScriptsAreNew) {
+      try {
+        collectScriptRegexSources(addUrl);
+      } catch (err) {}
+    }
 
     try {
       ingestMainWorldData(mainWorldData, addUrl);
@@ -738,7 +828,11 @@
       }
     } catch (err) {}
 
-    const hasPlaylistSources = items.some(i => i.fromPlaylist || !String(i.url).startsWith('blob:'));
+    // Only a real page/player source makes a blob: candidate redundant. Counting any
+    // non-blob item (an <a download> link, a meta tag) hid the only playable MSE source.
+    const hasPlaylistSources = items.some(
+      (i) => !String(i.url).startsWith('blob:') && (i.fromPlaylist || i.fromElement)
+    );
 
     try {
       visibleVideos.forEach(el => {
@@ -766,23 +860,35 @@
       });
     } catch (err) {}
 
-    // Prioritize main player/playlist sources over random background links
-    const explicitPlaylist = items.filter(i => i.fromPlaylist);
-    let finalItems = items;
-    if (explicitPlaylist.length > 0) {
-      finalItems = explicitPlaylist;
-    } else {
-      const tubeSources = items.filter(i => /\/vid_\d+p\.mp4/i.test(i.url || '') || /\/vid\d*\//i.test(i.url || ''));
-      if (tubeSources.length > 0) finalItems = tubeSources;
+    // Rank instead of bucket-replace: one playlist/meta URL used to discard every
+    // <video> source on the page, which is how the wrong (or a dead) file was offered.
+    // A structured-data URL is metadata, not what the player plays (eporner's contentUrl
+    // answers 403), so it is still dropped when a real element source exists.
+    function rankOf(item) {
+      if (item.fromElement) return 4;
+      if (item.fromPlaylist) return 3;
+      if (item.fromStructured) return 2;
+      if (item.fromLink) return 1;
+      return 0;
     }
-
-    // A structured-data URL is metadata, not what the player plays: eporner's contentUrl
-    // points at a host that answers 403 while the real file sits on another CDN and only
-    // appears in the page's own media element. When such an element exists, trust it.
-    if (finalItems.some(i => i.fromElement)) {
-      const withoutStructured = finalItems.filter(i => !i.fromStructured);
-      if (withoutStructured.length) finalItems = withoutStructured;
-    }
+    const tubeSources = items.filter(i => /\/vid_\d+p\.mp4/i.test(i.url || '') || /\/vid\d*\//i.test(i.url || ''));
+    const hasElementSource = items.some(i => i.fromElement);
+    const ranked = items
+      .filter(i => !(hasElementSource && i.fromStructured))
+      .slice()
+      .sort((a, b) => {
+        const tubeA = tubeSources.includes(a) ? 1 : 0;
+        const tubeB = tubeSources.includes(b) ? 1 : 0;
+        if (tubeA !== tubeB) return tubeB - tubeA;
+        return rankOf(b) - rankOf(a);
+      });
+    const seenFinalUrls = new Set();
+    const finalItems = ranked.filter((item) => {
+      const key = String(item.url || '');
+      if (!key || seenFinalUrls.has(key)) return false;
+      seenFinalUrls.add(key);
+      return true;
+    });
 
     return {
       items: finalItems,
@@ -974,6 +1080,9 @@
       return true;
     }
     if (req.type === 'GET_PAGE_PICKER_STATE') {
+      // tabs.sendMessage without a frameId reaches every frame; only the top frame owns
+      // the picker state, so an iframe must not answer first with an empty selection.
+      if (window.top !== window.self) return false;
       sendResponse({ active: pagePickerActive, items: getPickedPageItems() });
       return true;
     }
@@ -1005,6 +1114,24 @@
     }
   }
 
+  // A thumbnail alone does not make a card a video: navigation, avatars, breadcrumbs
+  // and article images are links too, and picking one fetched that page with the
+  // user's cookies. A card must carry a video hint before it can be picked.
+  function hasVideoHint(href, el) {
+    if (!href) return false;
+    if (hasMediaExtension(href)) return true;
+    if (/\/(video|videos|watch|v|clip|clips|movie|movies|embed|player|stream|album|media|view|reel|reels|short|shorts|post)\b/i.test(href)) return true;
+    if (el) {
+      try {
+        if (el.querySelector && el.querySelector('video, source')) return true;
+        const VIDEO_DATA = '[data-video],[data-video-url],[data-hls],[data-stream],[data-mp4],[data-file]';
+        if (el.matches && el.matches(VIDEO_DATA)) return true;
+        if (el.querySelector && el.querySelector(VIDEO_DATA)) return true;
+      } catch (e) {}
+    }
+    return false;
+  }
+
   function isVideoCardAnchor(a) {
     if (!a || a.tagName !== 'A') return false;
     const href = resolveUrlSafe(a.getAttribute('href'));
@@ -1012,12 +1139,12 @@
     // Ignore same-page hash links
     if (href.split('#')[0] === window.location.href.split('#')[0] && href.includes('#')) return false;
     if (hasMediaExtension(href)) return true;
-    if (a.querySelector('video, img, picture, canvas')) return true;
+    if (!hasVideoHint(href, a)) return false;
+    if (a.querySelector('video, source')) return true;
     const r = a.getBoundingClientRect();
     // Overlay <a class="cover"> or card link covering a thumbnail area
     if (r.width >= 60 && r.height >= 40) return true;
-    if (/\/(video|watch|v|clip|movie|embed|album|media|view|reel|short|post)\b/i.test(href)) return true;
-    return false;
+    return /\/(video|videos|watch|v|clip|clips|movie|movies|embed|player|stream|album|media|view|reel|reels|short|shorts|post)\b/i.test(href);
   }
 
   function findCardAnchorNearNode(node) {
@@ -1031,7 +1158,7 @@
           const r = cur.getBoundingClientRect();
           if (r.width >= 80 && r.height >= 50 && r.width <= window.innerWidth * 0.9 && r.height <= window.innerHeight * 0.9) {
             const href = resolveUrlSafe(link.getAttribute('href'));
-            if (href && /^https?:/i.test(href)) {
+            if (href && /^https?:/i.test(href) && hasVideoHint(href, link)) {
               return { cardEl: cur, anchorEl: link };
             }
           }
@@ -1200,7 +1327,30 @@
     return { found, dataSrcCandidate, embedCandidate, hasHlsPlayerHint };
   }
 
+  // Pages whose path is an action (log out, delete, checkout…) must never be fetched:
+  // a same-origin GET with credentials can execute it. Results are cached per URL so a
+  // second pick of the same card does not refetch the page.
+  const PAGE_ACTION_RE = /\/(?:logout|log-out|signout|sign-out|delete|remove|cart|checkout|unsubscribe|report|ban|block|follow|unfollow|like|vote|settings|account|edit)(?:[/?#]|$)/i;
+  const resolvedPageLinkCache = new Map();
+
+  function isActionablePageUrl(pageUrl) {
+    try {
+      return PAGE_ACTION_RE.test(new URL(pageUrl).pathname);
+    } catch (e) {
+      return true;
+    }
+  }
+
   async function resolveVideoFromPageLink(pageUrl, titleHint) {
+    if (isActionablePageUrl(pageUrl)) return null;
+    if (resolvedPageLinkCache.has(pageUrl)) return resolvedPageLinkCache.get(pageUrl);
+    const result = await resolveVideoFromPageLinkUncached(pageUrl, titleHint);
+    if (resolvedPageLinkCache.size > 20) resolvedPageLinkCache.clear();
+    resolvedPageLinkCache.set(pageUrl, result);
+    return result;
+  }
+
+  async function resolveVideoFromPageLinkUncached(pageUrl, titleHint) {
     try {
       const resp = await fetch(pageUrl, { credentials: 'include' });
       if (!resp.ok) return null;
@@ -1345,6 +1495,20 @@
     } catch (e) {}
   }
 
+  // Scroll and resize both fire many times per frame; rebuilding every box and badge on
+  // each event caused visible jitter and GC churn while dragging the scrollbar.
+  let pickerRenderFrame = null;
+  function schedulePickerRender() {
+    if (!pagePickerActive || !pickerOverlayRoot || pickerRenderFrame) return;
+    const raf = typeof window.requestAnimationFrame === 'function'
+      ? window.requestAnimationFrame.bind(window)
+      : (cb) => setTimeout(cb, 16);
+    pickerRenderFrame = raf(() => {
+      pickerRenderFrame = null;
+      renderPickerOverlays();
+    });
+  }
+
   function renderPickerOverlays() {
     if (!pickerOverlayRoot) return;
     while (pickerOverlayRoot.firstChild) pickerOverlayRoot.removeChild(pickerOverlayRoot.firstChild);
@@ -1469,9 +1633,35 @@
   }
 
   function onPickerKeyDown(e) {
-    if (e.key === 'Escape' && pagePickerActive) {
+    if (!pagePickerActive) return;
+    if (e.key === 'Escape') {
       stopPagePicker(true);
+      return;
     }
+    // The shield promises nothing on the page can be triggered while picking, but a
+    // focused link still navigates on Enter/Space.
+    if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar' || e.code === 'NumpadEnter') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    }
+  }
+
+  function blockPageSubmit(e) {
+    if (!pagePickerActive) return;
+    if (pickerBanner && pickerBanner.contains(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+  }
+
+  function blockPageTouch(e) {
+    if (!pagePickerActive) return;
+    // A tap on the shield is how a touch user picks: let it through so the synthetic
+    // click still reaches onPickerClick.
+    if (e.target === pickerShield) return;
+    if (pickerBanner && pickerBanner.contains(e.target)) return;
+    blockPageSubmit(e);
   }
 
   function startPagePicker(labels, maxPick) {
@@ -1583,9 +1773,11 @@
     window.addEventListener('auxclick', blockPageEvent, true);
     window.addEventListener('mousedown', blockPageEvent, true);
     window.addEventListener('pointerdown', blockPageEvent, true);
+    window.addEventListener('submit', blockPageSubmit, true);
+    window.addEventListener('touchstart', blockPageTouch, true);
     document.addEventListener('keydown', onPickerKeyDown, true);
-    window.addEventListener('scroll', renderPickerOverlays, true);
-    window.addEventListener('resize', renderPickerOverlays, true);
+    window.addEventListener('scroll', schedulePickerRender, true);
+    window.addEventListener('resize', schedulePickerRender, true);
 
     renderPickerOverlays();
   }
@@ -1596,9 +1788,11 @@
     window.removeEventListener('auxclick', blockPageEvent, true);
     window.removeEventListener('mousedown', blockPageEvent, true);
     window.removeEventListener('pointerdown', blockPageEvent, true);
+    window.removeEventListener('submit', blockPageSubmit, true);
+    window.removeEventListener('touchstart', blockPageTouch, true);
     document.removeEventListener('keydown', onPickerKeyDown, true);
-    window.removeEventListener('scroll', renderPickerOverlays, true);
-    window.removeEventListener('resize', renderPickerOverlays, true);
+    window.removeEventListener('scroll', schedulePickerRender, true);
+    window.removeEventListener('resize', schedulePickerRender, true);
     if (pickerShield) { try { pickerShield.remove(); } catch (e) {} pickerShield = null; }
     if (pickerBanner) { try { pickerBanner.remove(); } catch (e) {} pickerBanner = null; }
     if (pickerOverlayRoot) { try { pickerOverlayRoot.remove(); } catch (e) {} pickerOverlayRoot = null; }
@@ -1629,10 +1823,12 @@
       if (!chrome.runtime || !chrome.runtime.id) return;
       const scan = globalThis.__FVD_SCAN_DOM__ ? globalThis.__FVD_SCAN_DOM__() : scanDOM();
       if (scan && Array.isArray(scan.items) && scan.items.length > 0) {
-        chrome.runtime.sendMessage({
-          type: 'FOUND_DOM_MEDIA',
-          items: scan.items
-        }).catch(() => {});
+        // The automatic scan runs on every page mutation, so it is the path that used
+        // to feed thousands of .ts/.m4s fragments into the list.
+        const items = scan.items.filter((it) => it && it.url && !isStreamingSegmentUrl(it.url));
+        if (!items.length) return;
+        const pending = chrome.runtime.sendMessage({ type: 'FOUND_DOM_MEDIA', items });
+        if (pending && typeof pending.catch === 'function') pending.catch(() => {});
       }
     } catch (e) {}
   }
@@ -1643,6 +1839,17 @@
   try {
     let obsTimer = null;
     const observer = new MutationObserver((mutations) => {
+      // After the extension is reloaded or updated this context is orphaned, but the
+      // observer kept walking every added node for the lifetime of the tab.
+      try {
+        if (!chrome.runtime || !chrome.runtime.id) {
+          observer.disconnect();
+          return;
+        }
+      } catch (e) {
+        try { observer.disconnect(); } catch (e2) {}
+        return;
+      }
       let hasMediaChange = false;
       for (const m of mutations) {
         if (m.type === 'childList') {

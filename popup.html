@@ -38,7 +38,7 @@
         <img src="icons/icon32.png" alt="FVD" class="logo-img" />
         <div class="brand-text">
           <h1 id="txt-app-title">Flash Video Downloader</h1>
-          <span class="version" id="txt-app-version">v3.5.8</span>
+          <span class="version" id="txt-app-version">v3.8.0</span>
         </div>
       </div>
       <div class="header-actions">
@@ -349,7 +349,7 @@
               </svg>
             </button>
           </div>
-          <p class="credits-version" id="txt-settings-version">v3.5.8</p>
+          <p class="credits-version" id="txt-settings-version">v3.8.0</p>
         </div>
 
       </div>
@@ -367,12 +367,12 @@
       <a href="terms.html" target="_blank" rel="noopener noreferrer" class="footer-terms" id="link-footer-terms">
         <span data-i18n="termsLink">Terms of Service</span> · <span data-i18n="footerNoRefund">No refunds</span>
       </a>
-      <span id="txt-footer-version" class="footer-version">v3.5.8</span>
+      <span id="txt-footer-version" class="footer-version">v3.8.0</span>
     </footer>
   </div>
 
   <!-- Confirm Stop Modal -->
-  <div id="confirm-stop-modal" class="modal-overlay hidden">
+  <div id="confirm-stop-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="txt-confirm-title">
     <div class="modal-box">
       <h3 id="txt-confirm-title">Stop download?</h3>
       <p id="txt-confirm-desc">Are you sure you want to stop the download? Progress will be lost and the video will be removed from the list.</p>
@@ -384,7 +384,7 @@
   </div>
 
   <!-- Rate Limit Modal -->
-  <div id="rate-limit-modal" class="modal-overlay hidden">
+  <div id="rate-limit-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="txt-rate-limit-title">
     <div class="modal-box">
       <div class="modal-icon-warning">⏱️</div>
       <h3 id="txt-rate-limit-title" data-i18n="rateLimitTitle">Download Limit Reached</h3>
@@ -401,7 +401,7 @@
   </div>
 
   <!-- Review prompt after download milestones (1 / 5 / 10) -->
-  <div id="review-prompt-modal" class="modal-overlay hidden">
+  <div id="review-prompt-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="txt-review-prompt-title">
     <div class="modal-box">
       <div class="modal-icon-warning">⭐</div>
       <h3 id="txt-review-prompt-title" data-i18n="reviewPromptTitle">Enjoying Flash Video Downloader?</h3>
@@ -414,7 +414,7 @@
   </div>
 
   <!-- Sponsor Download Modal (Free users only) -->
-  <div id="sponsor-dl-modal" class="modal-overlay hidden">
+  <div id="sponsor-dl-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="txt-sponsor-title">
     <div class="modal-box sponsor-modal-box">
       <div class="sponsor-modal-header">
         <div class="sponsor-modal-title-row">
@@ -445,6 +445,9 @@
             <span class="speed-label" id="txt-normal-speed-label" data-i18n="sponsorSpeedLabel">est. speed</span>
           </div>
         </button>
+      </div>
+      <div class="sponsor-modal-footer">
+        <button type="button" id="btn-sponsor-cancel" class="btn-modal btn-modal-cancel" data-i18n="cancel">Cancel</button>
       </div>
     </div>
   </div>

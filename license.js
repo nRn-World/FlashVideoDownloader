@@ -175,7 +175,8 @@ async function getFeatureLimits() {
   if (proStatus.isPro) {
     return {
       tier: 'pro',
-      concurrentDownloads: 2,
+      // Matches what the Pro card and the store listing promise: 3 at once.
+      concurrentDownloads: 3,
       historyLimit: -1,
       canExportHistory: false,
       canBatchDownload: true,
@@ -188,7 +189,8 @@ async function getFeatureLimits() {
 
   return {
     tier: 'free',
-    concurrentDownloads: 2,
+    // Matches the Free column in the comparison table: 1 active download.
+    concurrentDownloads: 1,
     historyLimit: 10,
     canExportHistory: false,
     canBatchDownload: true,
