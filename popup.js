@@ -3121,3 +3121,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 });
+
+
+// Route "More tools from nRnWorld" links directly to Firefox AMO on Firefox (Chrome Web Store by default)
+(function initNrnMoreToolsLinks() {
+  if (!/Firefox/i.test(navigator.userAgent || '')) return;
+  document.querySelectorAll('a[data-firefox-href]').forEach(function (a) {
+    var ff = a.getAttribute('data-firefox-href');
+    if (ff) a.setAttribute('href', ff);
+  });
+})();
+
